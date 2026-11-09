@@ -5,7 +5,7 @@ import { api, can, MeProvider, SearchCtx, setCsrf, usePoll, type Approval, type 
 import { Backdrop, Icon, initials, Logo } from './ui';
 import { Nodes } from './views/Nodes';
 import { AddNode } from './views/AddNode';
-import { Request } from './views/Request';
+import { OpenApp, Request } from './views/Request';
 import { Approvals } from './views/Approvals';
 import { Audit } from './views/Audit';
 import { Policy } from './views/Policy';
@@ -33,7 +33,7 @@ function toggleTheme() {
 try { const t = localStorage.getItem('orbital-theme'); if (t) document.documentElement.dataset.theme = t; } catch { /* ignore */ }
 
 function Shell({ me }: { me: Me }) {
-  const [view, arg] = useRoute();
+  const [view, arg, arg2] = useRoute();
   const [search, setSearch] = useState('');
   const [approvals] = usePoll<Approval[]>(can(me, 'approvals:decide') ? '/v1/approvals' : null, 10000);
   const pending = approvals?.filter(a => a.status === 'pending').length ?? 0;
@@ -47,11 +47,12 @@ function Shell({ me }: { me: Me }) {
     ['roles', 'roles', 'Roles', can(me, 'rbac:write')],
     ['terminal', 'terminal', 'Terminal', true],
   ];
-  const current = view === 'live' ? 'audit' : view;
+  const current = view === 'live' ? 'audit' : view === 'app' ? 'request' : view;
   const screens: Record<string, React.ReactNode> = {
     nodes: <Nodes />,
     'add-node': <AddNode />,
-    request: <Request node={arg} />,
+    request: <Request node={arg} service={arg2} />,
+    app: <OpenApp label={arg} />,
     approvals: <Approvals />,
     audit: <Audit session={arg} />,
     policy: <Policy />,
@@ -115,7 +116,7 @@ function SignIn({ sso }: { sso: boolean }) {
           <div className="brand" style={{ padding: '4px 0 14px' }}><Logo /><span>Orbital</span></div>
           <h1>Sign in</h1>
           <p className="sub">Zero-trust access to your infrastructure. Every session needs a reason and is recorded.</p>
-          {sso && <a className="btn primary w-full justify-center" href="/v1/auth/login">Sign in with SSO</a>}
+          {sso && <a className="btn primary w-full justify-center" href={`/v1/auth/login?return_to=${encodeURIComponent(location.hash.slice(1))}`}>Sign in with SSO</a>}
           <details className="mt-4" open={!sso}>
             <summary className="small cursor-pointer">Break-glass admin</summary>
             <form className="mt-3" onSubmit={breakglass}>

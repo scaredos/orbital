@@ -3,7 +3,7 @@ import { api, can, clock, useMe, usePoll, type AuditEvent, type Session } from '
 import { Seg } from '../ui';
 import { Replay } from './Terminal';
 
-type Filter = 'all' | 'ssh' | 'web' | 'sftp' | 'live' | 'emergency';
+type Filter = 'all' | 'ssh' | 'web' | 'https' | 'sftp' | 'live' | 'emergency';
 
 export function Audit({ session: selected }: { session?: string }) {
   const me = useMe();
@@ -12,7 +12,7 @@ export function Audit({ session: selected }: { session?: string }) {
   const [sessions, error] = usePoll<Session[]>('/v1/sessions', 5000);
 
   const shown = (sessions ?? []).filter(s => ({
-    all: true, ssh: s.protocol === 'ssh', web: s.protocol === 'ssh-web', sftp: s.files.length > 0, live: !s.ended_at, emergency: s.emergency,
+    all: true, ssh: s.protocol === 'ssh', web: s.protocol === 'ssh-web', https: s.protocol === 'https', sftp: s.files.length > 0, live: !s.ended_at, emergency: s.emergency,
   })[filter]);
   const sel = sessions?.find(s => s.id === selected) ?? shown.find(s => s.recording_sha256);
 
@@ -39,7 +39,7 @@ export function Audit({ session: selected }: { session?: string }) {
           <div className="card rise" style={{ '--i': 1 } as React.CSSProperties}>
             <div className="row pad" style={{ paddingBottom: 0 }}>
               <Seg label="Filter sessions" value={filter} onChange={setFilter}
-                options={[['all', 'All'], ['ssh', 'SSH'], ['web', 'Browser'], ['sftp', 'SFTP'], ['live', 'Live'], ['emergency', 'Break-glass']]} />
+                options={[['all', 'All'], ['ssh', 'SSH'], ['web', 'Browser'], ['https', 'HTTPS'], ['sftp', 'SFTP'], ['live', 'Live'], ['emergency', 'Break-glass']]} />
             </div>
             <div className="tablewrap mt-2">
               <table className="t">
@@ -50,11 +50,12 @@ export function Audit({ session: selected }: { session?: string }) {
                       <td className="small">{clock(s.started_at)}</td>
                       <td><b>{s.username}</b></td>
                       <td className="whitespace-nowrap">
-                        <span className={`chip ${s.emergency ? 'bad' : 'acc'}`}>{s.files.length ? 'sftp' : s.protocol === 'ssh-web' ? 'browser' : 'ssh'}</span> {s.login}@{s.node_name}
+                        <span className={`chip ${s.emergency ? 'bad' : 'acc'}`}>{s.files.length ? 'sftp' : s.protocol === 'ssh-web' ? 'browser' : s.protocol}</span>{' '}
+                        {s.protocol === 'https' ? <>{s.service} on {s.node_name}</> : <>{s.login}@{s.node_name}</>}
                       </td>
                       <td className="small">{s.reason ?? ''}</td>
                       <td onClick={e => e.stopPropagation()}>
-                        {!s.ended_at ? (
+                        {s.protocol === 'https' ? <span className="small">{s.requests ?? 0} req{s.ended_at ? '' : ' · active'}</span> : !s.ended_at ? (
                           <span className="row" style={{ flexWrap: 'nowrap' }}><span className="dot live" />
                             {can(me, 'recordings:view') ? <a className="btn sm" href={`#live/${s.id}`}>Watch</a> : <span className="small">live</span>}
                           </span>
@@ -84,8 +85,11 @@ function Detail({ s }: { s: Session }) {
   const rows: [string, React.ReactNode][] = [
     [s.started_at, <>Session started · reason "{s.reason}"{s.emergency && <> · <span className="chip bad">break-glass</span></>}</>],
     ...s.files.map(f => [f.at, <><span className="chip">sftp</span> {f.op} <span className="mono">{f.path}</span>{f.bytes ? ` ${(f.bytes / 1024).toFixed(1)} KB` : ''}</>] as [string, React.ReactNode]),
-    ...(events ?? []).filter(e => e.kind === 'session.viewed_live' || e.kind === 'session.killed')
-      .map(e => [e.at, e.kind === 'session.killed' ? <>Killed: {String(e.data.reason)}</> : <>Viewed live by <b>{e.actor}</b></>] as [string, React.ReactNode]),
+    ...(events ?? []).filter(e => ['session.viewed_live', 'session.killed', 'http.request'].includes(e.kind))
+      .map(e => [e.at, e.kind === 'session.killed' ? <>Killed: {String(e.data.reason)}</>
+        : e.kind === 'http.request' ? <><span className="chip">{String(e.data.status)}</span> {String(e.data.method)} <span className="mono">{String(e.data.path)}</span>{' '}
+          <span className="small">{(Number(e.data.bytes) / 1024).toFixed(1)} KB · {String(e.data.duration_ms)} ms</span></>
+        : <>Viewed live by <b>{e.actor}</b></>] as [string, React.ReactNode]),
     ...(s.ended_at ? [[s.ended_at, <>Ended · {s.end_reason}</>] as [string, React.ReactNode]] : []),
   ];
   rows.sort((a, b) => a[0].localeCompare(b[0]));

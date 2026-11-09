@@ -7,6 +7,8 @@ name: orbital
 x-orch-env: &orch-env
   ORBITAL_DATABASE_URL: postgres://orbital:orbital@postgres/orbital
   ORBITAL_TLS_SANS: orchestrator,orchestrator2,localhost
+  # HTTPS apps at <service>.apps.orbital.test (the E2E points curl at the orchestrator with --connect-to)
+  ORBITAL_APPS_DOMAIN: apps.orbital.test
   ORBITAL_KEK_FILE: /run/secrets/orbital_kek
   ORBITAL_OIDC_ISSUER: http://keycloak:8080/realms/orbital
   ORBITAL_OIDC_CLIENT_ID: orbital
@@ -66,6 +68,7 @@ services:
     build: { context: .., target: testbox }
     image: orbital/testbox:dev
     hostname: test
+    volumes: ["./e2e:/e2e:ro"] # app.py: the sample web app
 
   # A user workstation: OpenSSH client + orbital CLI.
   client:

@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useState } from 'rea
 export type Perm = { perm: string; team?: string };
 export type Me = {
   id: string; username: string; groups: string[]; permissions: Perm[];
-  csrf?: string; fresh: boolean; sso: boolean; replica: string;
+  csrf?: string; fresh: boolean; sso: boolean; replica: string; apps_domain: string | null;
 };
 export type Node = {
   name: string; labels: Record<string, string>; services: Record<string, number>;
@@ -22,7 +22,7 @@ export type FileOp = { id: number; op: string; path: string; path2: string | nul
 export type Session = {
   id: string; grant_id: string | null; node_name: string; username: string; login: string; protocol: string; replica: string;
   emergency: boolean; started_at: string; ended_at: string | null; end_reason: string | null; recording_sha256: string | null;
-  reason: string | null; files: FileOp[];
+  reason: string | null; service: string | null; requests: number | null; files: FileOp[];
 };
 export type AuditEvent = { id: number; at: string; kind: string; severity: string; actor: string | null; data: Record<string, unknown> };
 export type Rule = {
