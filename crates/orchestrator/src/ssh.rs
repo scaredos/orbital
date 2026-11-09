@@ -538,6 +538,15 @@ async fn recheck(app: &AppRef, refresh_idp: bool) -> Result<()> {
         }
     }
 
+    // HTTPS app sessions are checked on every request; close the ones whose grant ran out
+    sqlx::query(
+        "UPDATE sessions s SET ended_at = now(), end_reason = CASE WHEN g.status = 'approved' THEN 'grant expired' ELSE 'grant ' || g.status END
+         FROM grants g WHERE g.id = s.grant_id AND s.protocol = 'https' AND s.ended_at IS NULL
+           AND (g.status <> 'approved' OR g.expires_at < now())",
+    )
+    .execute(&app.db)
+    .await?;
+
     let live: Vec<(Uuid, Uuid, Option<Uuid>)> = app.live.lock().await.iter().map(|(s, l)| (*s, l.user_id, l.device_id)).collect();
     if live.is_empty() {
         return Ok(());

@@ -1,4 +1,5 @@
 mod api;
+mod apps;
 mod auth;
 mod keys;
 mod policy;
@@ -40,6 +41,9 @@ pub struct Config {
     pub tls_cert: Option<String>,
     #[arg(long, env = "ORBITAL_TLS_KEY")]
     pub tls_key: Option<String>,
+    /// Base domain for HTTPS apps: <service>.<apps_domain> reaches that service (needs a wildcard DNS record); unset = off
+    #[arg(long, env = "ORBITAL_APPS_DOMAIN")]
+    pub apps_domain: Option<String>,
     #[arg(long, env = "ORBITAL_KEK_FILE")]
     pub kek_file: Option<String>,
     #[arg(long, env = "ORBITAL_KEK", hide_env_values = true)]
@@ -142,12 +146,16 @@ async fn main() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
     let mut cfg = Config::parse();
     // compose passes unset vars as "": treat empty as absent (an empty break-glass password must never work)
-    for v in [&mut cfg.admin_password, &mut cfg.webhook_url, &mut cfg.oidc_issuer, &mut cfg.oidc_client_secret, &mut cfg.tls_cert, &mut cfg.tls_key, &mut cfg.kek_file, &mut cfg.kek] {
+    for v in [&mut cfg.admin_password, &mut cfg.webhook_url, &mut cfg.oidc_issuer, &mut cfg.oidc_client_secret, &mut cfg.tls_cert, &mut cfg.tls_key, &mut cfg.apps_domain, &mut cfg.kek_file, &mut cfg.kek] {
         if v.as_deref() == Some("") {
             *v = None;
         }
     }
 
+    if let Some(d) = &cfg.apps_domain {
+        let portal_host = cfg.public_url.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("");
+        anyhow::ensure!(!portal_host.ends_with(&format!(".{d}")), "ORBITAL_PUBLIC_URL must not be under ORBITAL_APPS_DOMAIN ({d})");
+    }
     let db = connect_db(&cfg.database_url).await?;
     sqlx::migrate!("./migrations").run(&db).await.context("migrations")?;
     sqlx::query("INSERT INTO role_bindings (grp, role) VALUES ($1, 'admin'), ('orbital-local-admin', 'admin') ON CONFLICT DO NOTHING")

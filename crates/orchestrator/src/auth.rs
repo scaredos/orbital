@@ -342,7 +342,7 @@ pub async fn load_user(app: &App, user_id: Uuid, device_id: Option<Uuid>) -> Res
     Ok(Some(User { id: user_id, username, groups, permissions, device_id, csrf: None, auth_time: None }))
 }
 
-fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all("cookie").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
         let (k, v) = kv.trim().split_once('=')?;
         (k == name).then(|| v.to_string())
@@ -585,6 +585,7 @@ pub async fn me(State(app): State<AppRef>, user: User) -> Json<serde_json::Value
     v["fresh"] = json!(user.csrf.is_some() && fresh(user.auth_time, Utc::now()));
     v["sso"] = json!(app.oidc.is_some());
     v["replica"] = json!(app.cfg.replica_id);
+    v["apps_domain"] = json!(app.cfg.apps_domain);
     Json(v)
 }
 
