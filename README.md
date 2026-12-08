@@ -82,6 +82,7 @@ What Orbital is designed to do. The [roadmap](#roadmap) says which parts exist t
 - **Watch live** sessions read-only, and kill them instantly
 - Approval queue, break-glass alerts, signed webhooks, JSON audit stream for your SIEM
 - Fine-grained RBAC with built-in admin, team-admin, auditor and read-only roles
+- Everything is an HTTPS API ([OpenAPI](docs/openapi.yaml)); service accounts let automation drive all of it
 
 ### Fleet
 - See every node's agent version, and which ones are behind the release the orchestrator ships

@@ -98,5 +98,23 @@ portal's Roles page. A binding can be scoped to a team: its permissions then cov
 labelled `team=<team>` (`policy:write`, `devices:write` and `rbac:write` are never team-scoped).
 A team admin's join tokens must pin `team=<team>`; token labels override what the installer reports.
 
+## Automation and service accounts
+
+Everything the CLI and the portal do goes through the HTTPS API ([`docs/openapi.yaml`](../docs/openapi.yaml)),
+so scripts can drive all of it. For callers without a browser, an admin with `rbac:write` creates a
+service account (fresh sign-in required):
+
+```bash
+curl -X POST https://orbital.example.com/v1/service-accounts   -H "authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json'   -d '{"name": "ci", "groups": ["ci-bots"], "ttl_days": 90}'
+# {"username": "svc-ci", "token": "orbs_...", ...}  the token is shown once
+```
+
+The account is the user `svc-ci`; it gets permissions through role bindings on its groups, like any user.
+Its token passes step-up checks (policy and role changes, approvals, rollouts, disabling users) only if it
+was created with `"sensitive": true`. Every non-GET request a service token makes is audited as
+`service_token.used` (`warn` for sensitive tokens). `POST /v1/service-accounts/svc-ci/token` replaces its
+token, `DELETE /v1/service-accounts/svc-ci` removes it, and `/v1/users/svc-ci/disable` suspends it.
+Service accounts manage Orbital; they cannot open SSH sessions, which need a device-bound user certificate.
+
 Live view streams a running SSH session read-only to users with `recordings:view`; the user is told
 who is watching. It attaches on the replica that holds the session.

@@ -372,15 +372,28 @@ impl FromRequestParts<AppRef> for User {
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_string);
         if let Some(token) = bearer {
-            // CLI tokens only: a portal cookie value is never accepted as a bearer token
-            let row: Option<(Uuid, Option<Uuid>, Option<DateTime<Utc>>)> =
-                sqlx::query_as("SELECT user_id, device_id, auth_time FROM api_tokens WHERE token_hash = $1 AND expires_at > now() AND csrf IS NULL")
-                    .bind(sha256_hex(token.as_bytes()))
-                    .fetch_optional(&app.db)
-                    .await?;
-            let (uid, did, auth_time) = row.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "session expired, run `orbital login`"))?;
+            // CLI and service-account tokens only: a portal cookie value is never accepted as a bearer token
+            let hash = sha256_hex(token.as_bytes());
+            let row: Option<(Uuid, Option<Uuid>, Option<DateTime<Utc>>, bool, bool)> = sqlx::query_as(
+                "SELECT t.user_id, t.device_id, t.auth_time, t.sensitive, u.service FROM api_tokens t JOIN users u ON u.id = t.user_id
+                 WHERE t.token_hash = $1 AND t.expires_at > now() AND t.csrf IS NULL",
+            )
+            .bind(&hash)
+            .fetch_optional(&app.db)
+            .await?;
+            let (uid, did, auth_time, sensitive, service) = row.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "session expired, run `orbital login`"))?;
             let mut user = load_user(app, uid, did).await?.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user disabled"))?;
             user.auth_time = auth_time;
+            if service {
+                // No human to re-authenticate: a service token passes step-up only if an admin made it sensitive
+                // (itself a step-up action), and every write it makes is audited.
+                user.auth_time = sensitive.then(Utc::now);
+                sqlx::query("UPDATE api_tokens SET last_used = now() WHERE token_hash = $1").bind(&hash).execute(&app.db).await?;
+                if parts.method != Method::GET && parts.method != Method::HEAD {
+                    let data = serde_json::json!({"method": parts.method.as_str(), "path": parts.uri.path(), "sensitive": sensitive});
+                    app.audit("service_token.used", if sensitive { "warn" } else { "info" }, Some(&user.username), data).await;
+                }
+            }
             return Ok(user);
         }
         let token = cookie(&parts.headers, SESSION_COOKIE).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "login required"))?;

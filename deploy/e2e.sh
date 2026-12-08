@@ -176,6 +176,42 @@ $DC exec -T host test ! -e /var/lib/orbital/update-pending || fail "update was n
 as alice orbital audit --kind node.updated --limit 1 | grep -q '"node": "test"' || fail "no node.updated audit event"
 pass "signed release fetched, agent re-exec'd and reconnected (rollout succeeded)"
 
+echo "== API: service accounts, node labels, join tokens, trust material"
+API=https://orchestrator:8443
+# call <token|-> <method> <path> [curl args]: prints the status; the body is left in the client's /tmp/out
+call() { local t=$1 m=$2 p=$3; shift 3; local h=(); [ "$t" = - ] || h=(-H "authorization: Bearer $t")
+  $DC exec -T client curl -sS --cacert /ca.pem -o /tmp/out -w '%{http_code}' -X "$m" "${h[@]}" -H 'content-type: application/json' "$@" "$API$p"; }
+body() { $DC exec -T client cat /tmp/out; }
+as alice sh /e2e/kc-login.sh alice alice-dev-pw >/dev/null || fail "alice re-login (step-up)"
+atok=$(as alice python3 -c 'import json; print(json.load(open("/root/.orb-alice/config.json"))["token"])')
+[ "$(call "$atok" POST /v1/service-accounts -d '{"name":"ci","groups":["orbital-admins"],"ttl_days":1}')" = 200 ] || fail "create service account: $(body)"
+plain=$(body | jq "d['token']")
+[ "$(call "$plain" GET /v1/nodes)" = 200 ] || fail "service token cannot list nodes: $(body)"
+[ "$(call "$plain" GET /v1/policy)" = 200 ] || fail "service token cannot read policy"
+policy=$(body)
+[ "$(call "$plain" PUT /v1/policy -d "$policy")" = 401 ] && body | grep -q step_up_required || fail "plain service token passed step-up"
+[ "$(call "$atok" POST /v1/service-accounts/svc-ci/token -d '{"ttl_days":1,"sensitive":true}')" = 200 ] || fail "rotate token: $(body)"
+sens=$(body | jq "d['token']")
+[ "$(call "$plain" GET /v1/nodes)" = 401 ] || fail "rotated-out token still works"
+[ "$(call "$sens" PUT /v1/policy -d "$policy")" = 200 ] || fail "sensitive service token refused at step-up: $(body)"
+as alice orbital audit --kind service_token.used --limit 1 | grep -q svc-ci || fail "no service_token.used audit event"
+pass "service account: plain token stops at step-up, sensitive token passes and is audited, rotation revokes"
+[ "$(call "$sens" PATCH /v1/nodes/test -d '{"labels":{"env":"dev","e2e":"yes"}}')" = 200 ] || fail "set labels: $(body)"
+[ "$(call "$sens" GET /v1/nodes/test)" = 200 ] && body | grep -q '"e2e": *"yes"' || fail "label change not visible: $(body)"
+[ "$(call "$sens" PATCH /v1/nodes/test -d '{"labels":{"env":"dev"}}')" = 200 ] || fail "restore labels"
+as alice orbital node add >/dev/null 2>&1 || fail "mint join token"
+[ "$(call "$sens" GET /v1/join-tokens)" = 200 ] || fail "list join tokens"
+jid=$(body | jq "d[0]['id']") || fail "no outstanding join token listed"
+[ "$(call "$sens" DELETE "/v1/join-tokens/$jid")" = 200 ] || fail "revoke join token: $(body)"
+[ "$(call "$sens" DELETE "/v1/join-tokens/$jid")" = 404 ] || fail "revoked join token still there"
+[ "$(call - GET /v1/ca)" = 200 ] && body | grep -q '"ssh_node_ca": *"ssh-' || fail "trust material: $(body)"
+[ "$(call "$sens" GET /v1/replicas)" = 200 ] && [ "$(body | jq "len(d)")" = 2 ] || fail "replicas: $(body)"
+[ "$(call "$sens" GET '/v1/grants?all=true&limit=5')" = 200 ] && body | jq "d[0]['id']" >/dev/null || fail "grants?all: $(body)"
+[ "$(call "$sens" GET /v1/users)" = 200 ] && body | grep -q '"svc-ci"' || fail "users list: $(body)"
+[ "$(call "$atok" DELETE /v1/service-accounts/svc-ci)" = 200 ] || fail "delete service account: $(body)"
+[ "$(call "$sens" GET /v1/nodes)" = 401 ] || fail "deleted service account's token still works"
+pass "node labels edited, join token listed and revoked, replicas, grants, users and CA served over the API"
+
 echo "== HA: stop replica 1, ssh through replica 2"
 $DC stop orchestrator >/dev/null
 out=$(as alice env ORBITAL_URL=https://orchestrator2:8443 orbital ssh test --reason "ha" -- whoami) || fail "ssh via orchestrator2"

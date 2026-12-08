@@ -130,6 +130,13 @@ orbital user <username> --enable
 Roles, their permissions and which OIDC groups hold them are managed on the portal's Roles page; see
 [`deploy/README.md`](../deploy/README.md#portal-sessions-and-roles).
 
+### Automation
+
+Node labels, join tokens, users, service accounts, replicas and the full grant history are managed
+through the API rather than CLI commands; see
+[`deploy/README.md`](../deploy/README.md#automation-and-service-accounts) and the
+[API reference](openapi.yaml).
+
 ## The portal
 
 Open the orchestrator's URL in a browser and sign in with SSO. It offers everything above plus a

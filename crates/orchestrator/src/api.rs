@@ -1,6 +1,7 @@
 //! Public HTTPS API; the portal itself is served by web.rs.
 
 use crate::{
+    accounts,
     auth::{self, err, ApiResult, User},
     policy::{self, Decision, Rule},
     rbac, replica_urls, update,
@@ -36,7 +37,11 @@ pub async fn serve(app: AppRef) -> Result<()> {
         .route("/v1/me", get(auth::me))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/join", post(join_token))
-        .route("/v1/nodes/{name}", delete(remove_node))
+        .route("/v1/nodes/{name}", get(get_node).patch(set_node_labels).delete(remove_node))
+        .route("/v1/join-tokens", get(list_join_tokens))
+        .route("/v1/join-tokens/{id}", delete(revoke_join_token))
+        .route("/v1/replicas", get(list_replicas))
+        .route("/v1/ca", get(trust))
         .route("/v1/rollouts", get(update::list).post(update::create))
         .route("/v1/rollouts/{id}/cancel", post(update::cancel))
         .route("/dl/{token}", get(download_agent))
@@ -53,7 +58,11 @@ pub async fn serve(app: AppRef) -> Result<()> {
         .route("/v1/audit", get(list_audit))
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", delete(revoke_device))
+        .route("/v1/users", get(accounts::list_users))
         .route("/v1/users/{username}/{action}", post(set_user_disabled))
+        .route("/v1/service-accounts", get(accounts::list).post(accounts::create))
+        .route("/v1/service-accounts/{username}", delete(accounts::delete))
+        .route("/v1/service-accounts/{username}/token", post(accounts::rotate))
         .route("/v1/rbac", get(rbac::get))
         .route("/v1/rbac/roles/{name}", put(rbac::put_role).delete(rbac::delete_role))
         .route("/v1/rbac/bindings", post(rbac::add_binding).delete(rbac::delete_binding))
@@ -84,26 +93,106 @@ pub async fn load_rules(app: &App) -> Result<Vec<Rule>> {
 
 /// A user sees the nodes they hold `nodes:read` for, plus those some policy rule could let them reach.
 async fn list_nodes(State(app): State<AppRef>, user: User) -> ApiResult<Json<Value>> {
-    let rules = load_rules(&app).await?;
+    Ok(Json(json!(visible_nodes(&app, &user, None).await?)))
+}
+
+async fn get_node(State(app): State<AppRef>, user: User, Path(name): Path<String>) -> ApiResult<Json<Value>> {
+    let mut v = visible_nodes(&app, &user, Some(&name)).await?;
+    v.pop().map(Json).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such node"))
+}
+
+async fn visible_nodes(app: &App, user: &User, only: Option<&str>) -> ApiResult<Vec<Value>> {
+    let rules = load_rules(app).await?;
     type Labels = sqlx::types::Json<BTreeMap<String, String>>;
     let rows: Vec<(String, Labels, Value, Option<DateTime<Utc>>, Option<String>, DateTime<Utc>, bool, bool, Option<String>)> = sqlx::query_as(
         "SELECT name, labels, services, last_seen, version, cert_expires_at,
                 last_seen > now() - interval '90 seconds',
                 last_seen IS NULL OR last_seen < now() - make_interval(days => $1), arch
-         FROM nodes ORDER BY name",
+         FROM nodes WHERE $2::text IS NULL OR name = $2 ORDER BY name",
     )
     .bind(app.cfg.stale_days as i32)
+    .bind(only)
     .fetch_all(&app.db)
     .await?;
-    Ok(Json(json!(rows
+    Ok(rows
         .into_iter()
         .filter(|r| user.has_for("nodes:read", &r.1) || rules.iter().any(|rule| policy::applies(rule, &user.groups, &r.1)))
         .map(|(name, labels, services, last_seen, version, cert_expires, online, stale, arch)| json!({
             "name": name, "labels": labels, "services": services, "last_seen": last_seen, "version": version,
             "cert_expires_at": cert_expires, "online": online, "stale": stale, "arch": arch,
-            "update_available": update::outdated(&app, arch.as_deref(), version.as_deref()),
+            "update_available": update::outdated(app, arch.as_deref(), version.as_deref()),
         }))
-        .collect::<Vec<_>>())))
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct LabelsReq {
+    labels: BTreeMap<String, String>,
+}
+
+/// Replaces a node's labels. Needs `nodes:write` on the node as it is and as it will be, so a team admin
+/// can neither take another team's node nor hand theirs away. Live sessions are re-checked at once.
+async fn set_node_labels(State(app): State<AppRef>, user: User, Path(name): Path<String>, Json(b): Json<LabelsReq>) -> ApiResult<Json<Value>> {
+    if !b.labels.iter().all(|(k, v)| valid_label(k) && valid_label(v)) {
+        return Err(err(StatusCode::BAD_REQUEST, "label keys and values: 1-63 chars of [A-Za-z0-9-_.]"));
+    }
+    let old: Option<sqlx::types::Json<BTreeMap<String, String>>> =
+        sqlx::query_scalar("SELECT labels FROM nodes WHERE name = $1").bind(&name).fetch_optional(&app.db).await?;
+    let old = old.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such node"))?.0;
+    user.require_for("nodes:write", &old)?;
+    user.require_for("nodes:write", &b.labels)?;
+    sqlx::query("UPDATE nodes SET labels = $2 WHERE name = $1").bind(&name).bind(sqlx::types::Json(&b.labels)).execute(&app.db).await?;
+    app.audit("node.labels_changed", "warn", Some(&user.username), json!({"node": name, "from": old, "to": b.labels})).await;
+    app.notify_change().await;
+    Ok(Json(json!({"node": name, "labels": b.labels})))
+}
+
+/// Join tokens not used yet and not expired; `id` is the token's SHA-256 (the token itself is never stored).
+async fn list_join_tokens(State(app): State<AppRef>, user: User) -> ApiResult<Json<Value>> {
+    let (global, teams) = user.scope("nodes:write")?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', j.token_hash, 'created_by', u.username, 'labels', j.labels, 'expires_at', j.expires_at)
+         FROM join_tokens j LEFT JOIN users u ON u.id = j.created_by
+         WHERE j.used_at IS NULL AND j.expires_at > now() AND ($1 OR j.labels->>'team' = ANY($2))
+         ORDER BY j.expires_at",
+    )
+    .bind(global)
+    .bind(&teams)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(Json(json!(rows)))
+}
+
+async fn revoke_join_token(State(app): State<AppRef>, user: User, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let labels: Option<sqlx::types::Json<BTreeMap<String, String>>> =
+        sqlx::query_scalar("SELECT labels FROM join_tokens WHERE token_hash = $1 AND used_at IS NULL").bind(&id).fetch_optional(&app.db).await?;
+    user.require_for("nodes:write", &labels.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such unused join token"))?.0)?;
+    sqlx::query("DELETE FROM join_tokens WHERE token_hash = $1 AND used_at IS NULL").bind(&id).execute(&app.db).await?;
+    app.audit("node.join_token_revoked", "info", Some(&user.username), json!({"id": id})).await;
+    Ok(Json(json!({"revoked": id})))
+}
+
+async fn list_replicas(State(app): State<AppRef>, user: User) -> ApiResult<Json<Value>> {
+    user.scope("nodes:read")?;
+    let rows: Vec<Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('id', id, 'agent_url', agent_url, 'last_seen', last_seen, 'alive', last_seen > now() - interval '2 minutes')
+         FROM replicas ORDER BY id",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    Ok(Json(json!(rows)))
+}
+
+/// Public trust material, for scripts that set up clients and hosts without the CLI or installer.
+async fn trust(State(app): State<AppRef>) -> ApiResult<Json<Value>> {
+    let k = &app.keys;
+    Ok(Json(json!({
+        "portal_ca_pem": k.public_ca_pem(),
+        "agent_ca_fingerprint": k.ca_fingerprint(),
+        "agent_ca_algorithm": k.ca_algorithm().name(),
+        "ssh_node_ca": k.ssh_node_ca.public_key().to_openssh().map_err(anyhow::Error::from)?,
+        "ssh_relay_host_key": k.ssh_host_key.public_key().to_openssh().map_err(anyhow::Error::from)?,
+    })))
 }
 
 #[derive(Deserialize, Default)]
@@ -335,12 +424,35 @@ async fn get_grant(State(app): State<AppRef>, user: User, Path(id): Path<Uuid>) 
     Ok(Json(g))
 }
 
-async fn my_grants(State(app): State<AppRef>, user: User) -> ApiResult<Json<Vec<GrantRow>>> {
+#[derive(Deserialize)]
+struct GrantsQuery {
+    /// everyone's grants (needs audit:read), not just the caller's
+    #[serde(default)]
+    all: bool,
+    status: Option<String>,
+    node: Option<String>,
+    user: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn my_grants(State(app): State<AppRef>, user: User, Query(q): Query<GrantsQuery>) -> ApiResult<Json<Vec<GrantRow>>> {
+    let (global, teams) = if q.all { user.scope("audit:read")? } else { (true, vec![]) };
     Ok(Json(
-        sqlx::query_as::<_, GrantRow>(&format!("{GRANT_SELECT} WHERE g.user_id = $1 ORDER BY g.created_at DESC LIMIT 20"))
-            .bind(user.id)
-            .fetch_all(&app.db)
-            .await?,
+        sqlx::query_as::<_, GrantRow>(&format!(
+            "{GRANT_SELECT} WHERE ($1 OR g.user_id = $2) AND ($3 OR n.labels->>'team' = ANY($4))
+               AND ($5::text IS NULL OR g.status = $5) AND ($6::text IS NULL OR n.name = $6) AND ($7::text IS NULL OR u.username = $7)
+             ORDER BY g.created_at DESC LIMIT $8"
+        ))
+        .bind(q.all)
+        .bind(user.id)
+        .bind(global)
+        .bind(&teams)
+        .bind(&q.status)
+        .bind(&q.node)
+        .bind(&q.user)
+        .bind(q.limit.unwrap_or(20).clamp(1, 500))
+        .fetch_all(&app.db)
+        .await?,
     ))
 }
 

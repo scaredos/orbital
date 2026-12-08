@@ -11,6 +11,8 @@ info:
 
     - *CLI token*: `Authorization: Bearer orb_...`, issued by `POST /v1/auth/exchange`, bound to a
       device key, valid 8 hours.
+    - *Service-account token*: `Authorization: Bearer orbs_...`, from `POST /v1/service-accounts`, for
+      automation. Valid 1-365 days. Every non-GET request made with one is audited (`service_token.used`).
     - *Portal session*: the `orbital_session` cookie (HttpOnly, Secure, SameSite=Strict; 8 hours
       absolute, 30 minutes idle). Every request other than GET/HEAD must also send the session's CSRF
       token in `x-orbital-csrf`; the token is the `csrf` field of `GET /v1/me`.
@@ -18,6 +20,7 @@ info:
     **Step-up.** Sensitive operations (marked "needs a fresh sign-in") require that the identity
     provider authenticated the user within the last 5 minutes. Otherwise they return `401` with
     `{"error": "step_up_required"}`; sign in again through `/v1/auth/login?step_up=true` and retry.
+    A service-account token passes step-up only if it was created `sensitive`.
 
     **Permissions.** `nodes:read nodes:write policy:read policy:write audit:read recordings:view
     sessions:kill approvals:decide devices:write rbac:write nodes:update`. A permission is held globally or for one
@@ -44,6 +47,7 @@ tags:
   - name: audit
   - name: devices
   - name: users
+  - name: service accounts
   - name: rbac
   - name: system
 
@@ -204,6 +208,44 @@ paths:
         "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for these labels }
 
   /v1/nodes/{name}:
+    get:
+      tags: [nodes]
+      summary: Read a node
+      description: Same visibility as `GET /v1/nodes`; nodes the caller cannot see are 404.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The node
+          content: { application/json: { schema: { $ref: "#/components/schemas/Node" } } }
+        "404": { $ref: "#/components/responses/Error", description: No such node }
+    patch:
+      tags: [nodes]
+      summary: Replace a node's labels
+      description: |
+        Needs `nodes:write` on the node with its current labels and with the new ones, so a team admin
+        can neither take over another team's node nor move one out of their team. Live sessions are
+        re-checked against the policy at once.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [labels]
+              properties:
+                labels: { $ref: "#/components/schemas/Labels" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { type: object, properties: { node: { type: string }, labels: { $ref: "#/components/schemas/Labels" } } }
+        "400": { $ref: "#/components/responses/Error", description: "Label keys and values must be 1-63 chars of `[A-Za-z0-9-_.]`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for the current or the new labels }
+        "404": { $ref: "#/components/responses/Error", description: No such node }
     delete:
       tags: [nodes]
       summary: Remove a node
@@ -218,6 +260,87 @@ paths:
           content: { application/json: { schema: { type: object, properties: { removed: { type: string } } } } }
         "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for this node }
         "404": { $ref: "#/components/responses/Error", description: No such node }
+
+  /v1/join-tokens:
+    get:
+      tags: [nodes]
+      summary: List unused join tokens
+      description: |
+        Needs `nodes:write`; a team-scoped holder sees the tokens pinned to its team. Tokens are stored
+        only as hashes, so `id` is the token's SHA-256 and the token itself cannot be read back.
+      responses:
+        "200":
+          description: Unused, unexpired tokens, soonest expiry first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string, description: Hex SHA-256 of the token }
+                    created_by: { type: [string, "null"] }
+                    labels: { $ref: "#/components/schemas/Labels" }
+                    expires_at: { type: string, format: date-time }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` }
+
+  /v1/join-tokens/{id}:
+    delete:
+      tags: [nodes]
+      summary: Revoke an unused join token
+      description: Needs `nodes:write` for the token's labels.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Revoked
+          content: { application/json: { schema: { type: object, properties: { revoked: { type: string } } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for the token's labels }
+        "404": { $ref: "#/components/responses/Error", description: No such unused token }
+
+  /v1/replicas:
+    get:
+      tags: [system]
+      summary: List orchestrator replicas
+      description: Needs `nodes:read` (global or team). Every replica heartbeats every 20 seconds.
+      responses:
+        "200":
+          description: Replicas by id
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string }
+                    agent_url: { type: string, description: "`host:port` agents dial for this replica" }
+                    last_seen: { type: string, format: date-time }
+                    alive: { type: boolean, description: Seen in the last 2 minutes }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:read` }
+
+  /v1/ca:
+    get:
+      tags: [system]
+      summary: Public trust material
+      description: |
+        No authentication. For scripts that configure clients and hosts without the CLI or installer.
+        Fetching it over a connection you cannot yet verify is trust on first use: compare it with
+        `$ORBITAL_DATA_DIR/ca.pem` on the orchestrator.
+      security: []
+      responses:
+        "200":
+          description: Public keys and certificates
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  portal_ca_pem: { type: string, description: CA of the self-issued portal certificate (the `ca.pem` users pass to `orbital login --ca`) }
+                  agent_ca_fingerprint: { type: string, description: Hex SHA-256 of the agent CA certificate (DER), pinned by agents }
+                  agent_ca_algorithm: { type: string, enum: [ml-dsa-65, ecdsa-p256] }
+                  ssh_node_ca: { type: string, description: OpenSSH public key nodes' sshd trusts (`TrustedUserCAKeys`) }
+                  ssh_relay_host_key: { type: string, description: OpenSSH host key of the SSH relay }
 
   /v1/rollouts:
     get:
@@ -356,7 +479,16 @@ paths:
         "404": { $ref: "#/components/responses/Error", description: No such node }
     get:
       tags: [grants]
-      summary: The caller's 20 most recent grants
+      summary: List grants
+      description: |
+        The caller's own grants, or with `all=true` everyone's (needs `audit:read`; a team-scoped holder
+        sees grants on its team's nodes). Grants on removed nodes are not listed.
+      parameters:
+        - { name: all, in: query, schema: { type: boolean, default: false } }
+        - { name: status, in: query, schema: { type: string, enum: [pending, approved, denied, revoked] } }
+        - { name: node, in: query, schema: { type: string } }
+        - { name: user, in: query, schema: { type: string }, description: Username }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 20 } }
       responses:
         "200":
           description: Grants, newest first
@@ -547,6 +679,130 @@ paths:
           description: Revoked
           content: { application/json: { schema: { type: object, properties: { revoked: { type: string, format: uuid } } } } }
         "404": { $ref: "#/components/responses/Error", description: No such device (or not yours, or already revoked) }
+
+  /v1/users:
+    get:
+      tags: [users]
+      summary: List users
+      description: Needs `rbac:write`. SSO users, the break-glass admin and service accounts.
+      responses:
+        "200":
+          description: Users by name
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    username: { type: string }
+                    email: { type: [string, "null"] }
+                    groups: { type: array, items: { type: string } }
+                    disabled: { type: boolean }
+                    service: { type: boolean, description: A service account }
+                    sso: { type: boolean, description: Has an OIDC identity }
+                    devices: { type: integer, description: Devices not revoked }
+                    created_at: { type: string, format: date-time }
+                    updated_at: { type: string, format: date-time }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+
+  /v1/service-accounts:
+    get:
+      tags: [service accounts]
+      summary: List service accounts
+      description: Needs `rbac:write`. Tokens are never shown again after creation.
+      responses:
+        "200":
+          description: Service accounts with their unexpired tokens
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    username: { type: string }
+                    groups: { type: array, items: { type: string } }
+                    disabled: { type: boolean }
+                    created_by: { type: string }
+                    created_at: { type: string, format: date-time }
+                    tokens:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          expires_at: { type: string, format: date-time }
+                          last_used: { type: string, format: date-time }
+                          sensitive: { type: boolean }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+    post:
+      tags: [service accounts]
+      summary: Create a service account and its token
+      description: |
+        Needs `rbac:write` and a fresh sign-in. Creates user `svc-<name>` with the given groups; its
+        permissions come from the role bindings of those groups, like any user's. A `sensitive` token
+        also passes step-up checks (policy and RBAC changes, approvals, rollouts, user disable). The
+        token is returned once.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, description: "1-48 chars of `[A-Za-z0-9-_.]`" }
+                groups: { type: array, items: { type: string } }
+                ttl_days: { type: integer, minimum: 1, maximum: 365, default: 90 }
+                sensitive: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Created
+          content: { application/json: { schema: { $ref: "#/components/schemas/ServiceToken" } } }
+        "400": { $ref: "#/components/responses/Error", description: Bad name, group or ttl }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+        "409": { $ref: "#/components/responses/Error", description: A user with that name exists }
+
+  /v1/service-accounts/{username}:
+    delete:
+      tags: [service accounts]
+      summary: Delete a service account
+      description: Needs `rbac:write` and a fresh sign-in. Its tokens stop working and its grants are deleted.
+      parameters:
+        - { name: username, in: path, required: true, schema: { type: string, examples: [svc-ci] } }
+      responses:
+        "200":
+          description: Deleted
+          content: { application/json: { schema: { type: object, properties: { deleted: { type: string } } } } }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+        "404": { $ref: "#/components/responses/Error", description: No such service account }
+
+  /v1/service-accounts/{username}/token:
+    post:
+      tags: [service accounts]
+      summary: Issue a new token
+      description: Needs `rbac:write` and a fresh sign-in. Replaces every existing token of the account and re-enables it.
+      parameters:
+        - { name: username, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_days: { type: integer, minimum: 1, maximum: 365, default: 90 }
+                sensitive: { type: boolean, default: false }
+      responses:
+        "200":
+          description: The new token
+          content: { application/json: { schema: { $ref: "#/components/schemas/ServiceToken" } } }
+        "400": { $ref: "#/components/responses/Error", description: Bad ttl }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+        "404": { $ref: "#/components/responses/Error", description: No such service account }
 
   /v1/users/{username}/{action}:
     post:
@@ -782,6 +1038,15 @@ components:
                     sent_at: { type: [string, "null"], format: date-time }
                     finished_at: { type: [string, "null"], format: date-time }
                     error: { type: [string, "null"] }
+
+    ServiceToken:
+      type: object
+      required: [username, token, expires_at, sensitive]
+      properties:
+        username: { type: string, examples: [svc-ci] }
+        token: { type: string, description: "`orbs_...`; shown only in this response" }
+        expires_at: { type: string, format: date-time }
+        sensitive: { type: boolean, description: Passes step-up checks }
 
     JoinToken:
       type: object

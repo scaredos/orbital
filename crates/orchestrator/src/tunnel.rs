@@ -106,7 +106,8 @@ async fn enroll(
     labels: &BTreeMap<String, String>,
     services: &BTreeMap<String, u16>,
 ) -> Result<HelloReply> {
-    if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+    // "join" would be shadowed by /v1/nodes/join in the API
+    if name.is_empty() || name.len() > 63 || name == "join" || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
         bail!("invalid node name {name:?}");
     }
     let mut tx = app.db.begin().await?;
