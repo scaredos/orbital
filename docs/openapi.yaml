@@ -1,0 +1,820 @@
+openapi: 3.1.0
+info:
+  title: Orbital orchestrator API
+  version: 0.1.0
+  summary: HTTPS API served by orbital-orchestrator on its public URL (default port 8443).
+  description: |
+    The same API backs the `orbital` CLI and the web portal. It is pre-alpha and unversioned beyond
+    the `/v1` prefix: expect breaking changes.
+
+    **Authentication.** Two kinds of session exist and are not interchangeable:
+
+    - *CLI token*: `Authorization: Bearer orb_...`, issued by `POST /v1/auth/exchange`, bound to a
+      device key, valid 8 hours.
+    - *Portal session*: the `orbital_session` cookie (HttpOnly, Secure, SameSite=Strict; 8 hours
+      absolute, 30 minutes idle). Every request other than GET/HEAD must also send the session's CSRF
+      token in `x-orbital-csrf`; the token is the `csrf` field of `GET /v1/me`.
+
+    **Step-up.** Sensitive operations (marked "needs a fresh sign-in") require that the identity
+    provider authenticated the user within the last 5 minutes. Otherwise they return `401` with
+    `{"error": "step_up_required"}`; sign in again through `/v1/auth/login?step_up=true` and retry.
+
+    **Permissions.** `nodes:read nodes:write policy:read policy:write audit:read recordings:view
+    sessions:kill approvals:decide devices:write rbac:write`. A permission is held globally or for one
+    team (nodes labelled `team=<team>`); `policy:write`, `devices:write` and `rbac:write` are global only.
+
+    **Errors.** Every error is `{"error": "<message>"}` with a 4xx/5xx status. Any authenticated
+    operation can return `401` (no or expired session, user disabled) and `500`.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: https://orbital.example.com
+    description: Your orchestrator's ORBITAL_PUBLIC_URL
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+tags:
+  - name: auth
+  - name: nodes
+  - name: policy
+  - name: grants
+  - name: sessions
+  - name: audit
+  - name: devices
+  - name: users
+  - name: rbac
+  - name: system
+
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      summary: Liveness and readiness
+      description: 200 only while Postgres answers.
+      security: []
+      responses:
+        "200":
+          description: Healthy
+          content: { text/plain: { schema: { type: string, const: ok } } }
+        "503":
+          description: Postgres is unreachable
+          content: { text/plain: { schema: { type: string, const: database unavailable } } }
+
+  /v1/auth/login:
+    get:
+      tags: [auth]
+      summary: Start an OIDC sign-in
+      description: |
+        Redirects the browser to the identity provider. Without `cli_port` the flow ends in a portal
+        session cookie; with it, the callback redirects to the CLI's loopback listener at
+        `http://127.0.0.1:<cli_port>/callback?code=<one-time code>&state=<cli_state>`.
+      security: []
+      parameters:
+        - { name: cli_port, in: query, schema: { type: integer, minimum: 0, maximum: 65535 }, description: Loopback port the CLI listens on }
+        - { name: cli_state, in: query, schema: { type: string }, description: Opaque value echoed back to the CLI }
+        - { name: step_up, in: query, schema: { type: boolean, default: false }, description: Ask the IdP to re-authenticate (max_age=300) }
+        - { name: return_to, in: query, schema: { type: string }, description: "Portal hash route to land on, e.g. `approvals`. Reduced to `[A-Za-z0-9-/_]`, 100 chars" }
+      responses:
+        "303": { description: Redirect to the identity provider }
+        "404": { $ref: "#/components/responses/Error", description: OIDC is not configured }
+
+  /v1/auth/callback:
+    get:
+      tags: [auth]
+      summary: OIDC redirect URI
+      description: Register `<ORBITAL_PUBLIC_URL>/v1/auth/callback` with the identity provider. Not called directly.
+      security: []
+      parameters:
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: code, in: query, schema: { type: string } }
+        - { name: error, in: query, schema: { type: string } }
+      responses:
+        "303":
+          description: Signed in. Portal flow sets the `orbital_session` cookie and redirects to `/#<return_to>`; CLI flow redirects to the loopback listener.
+        "400": { $ref: "#/components/responses/Error", description: Unknown or expired login state, or missing code }
+        "401": { $ref: "#/components/responses/Error", description: The IdP reported an error or the code exchange failed }
+        "403": { $ref: "#/components/responses/Error", description: The IdP username is `admin`, which is reserved for the local break-glass account }
+        "409": { $ref: "#/components/responses/Error", description: The username already belongs to another identity }
+
+  /v1/auth/exchange:
+    post:
+      tags: [auth]
+      summary: Complete a CLI login
+      description: |
+        Trades a one-time login code (from the OIDC loopback redirect) or the break-glass password for a
+        device-bound API token and an SSH user certificate for the device key. Both are valid 8 hours.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_pubkey, device_name]
+              properties:
+                code: { type: string, description: One-time code; expires 5 minutes after sign-in }
+                password: { type: string, description: Break-glass admin password, used when `code` is absent }
+                device_pubkey: { type: string, description: Device public key in OpenSSH format }
+                device_name: { type: string }
+      responses:
+        "200":
+          description: Signed in
+          content: { application/json: { schema: { $ref: "#/components/schemas/LoginResult" } } }
+        "400": { $ref: "#/components/responses/Error", description: Neither code nor password, or an unparsable device key }
+        "401": { $ref: "#/components/responses/Error", description: Invalid or expired code, bad password, or user disabled }
+        "403": { $ref: "#/components/responses/Error", description: Break-glass is disabled, or this device was revoked }
+        "409": { $ref: "#/components/responses/Error", description: An SSO user is already named `admin` }
+        "429": { $ref: "#/components/responses/Error", description: 5 failed break-glass attempts from this address in 15 minutes }
+
+  /v1/auth/password:
+    post:
+      tags: [auth]
+      summary: Portal sign-in for the break-glass admin
+      description: Sets the `orbital_session` cookie. Enabled only when `ORBITAL_ADMIN_PASSWORD` is set.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        "200":
+          description: Signed in
+          content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } }
+        "401": { $ref: "#/components/responses/Error", description: Bad password }
+        "403": { $ref: "#/components/responses/Error", description: Break-glass is disabled }
+        "409": { $ref: "#/components/responses/Error", description: An SSO user is already named `admin` }
+        "429": { $ref: "#/components/responses/Error", description: 5 failed attempts from this address in 15 minutes }
+
+  /v1/auth/logout:
+    post:
+      tags: [auth]
+      summary: End the portal session
+      description: Deletes the session behind the cookie and clears it. A bearer token is accepted but not revoked.
+      responses:
+        "200":
+          description: Signed out
+          content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } }
+
+  /v1/me:
+    get:
+      tags: [auth]
+      summary: The signed-in user
+      responses:
+        "200":
+          description: Current user
+          content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } }
+
+  /v1/nodes:
+    get:
+      tags: [nodes]
+      summary: List nodes
+      description: Returns the nodes the caller holds `nodes:read` for, plus those some policy rule could let them reach.
+      responses:
+        "200":
+          description: Nodes, ordered by name
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Node" } } } }
+
+  /v1/nodes/join:
+    post:
+      tags: [nodes]
+      summary: Mint a join token
+      description: |
+        Needs `nodes:write`. A team-scoped holder must pin its own `team` label. The token is single use
+        and expires in one hour. Labels given here override what the installer reports.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                labels: { $ref: "#/components/schemas/Labels" }
+      responses:
+        "200":
+          description: Token and install one-liner
+          content: { application/json: { schema: { $ref: "#/components/schemas/JoinToken" } } }
+        "400": { $ref: "#/components/responses/Error", description: "Label keys and values must be 1-63 chars of `[A-Za-z0-9-_.]`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for these labels }
+
+  /v1/nodes/{name}:
+    delete:
+      tags: [nodes]
+      summary: Remove a node
+      description: |
+        Needs `nodes:write` on the node. Revokes its pending and approved grants, puts its certificate
+        serials on the deny list and drops its tunnel.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Removed
+          content: { application/json: { schema: { type: object, properties: { removed: { type: string } } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for this node }
+        "404": { $ref: "#/components/responses/Error", description: No such node }
+
+  /dl/{token}:
+    get:
+      tags: [nodes]
+      summary: Download a pre-configured agent
+      description: |
+        The join token is the credential. Returns the stock agent binary with an enrollment trailer
+        (orchestrator URLs, CA fingerprint, the token, key algorithm) appended. The token stays valid
+        until an agent enrolls with it or it expires.
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+        - { name: arch, in: query, schema: { type: string, enum: [x86_64, amd64, aarch64, arm64], default: x86_64 } }
+      responses:
+        "200":
+          description: Agent binary
+          content: { application/octet-stream: { schema: { type: string, format: binary } } }
+        "400": { $ref: "#/components/responses/Error", description: Unsupported architecture }
+        "404": { $ref: "#/components/responses/Error", description: Token invalid, expired or used, or this orchestrator has no binary for the architecture }
+
+  /v1/policy:
+    get:
+      tags: [policy]
+      summary: Read the policy
+      description: Needs `policy:read`.
+      responses:
+        "200":
+          description: All rules, ordered by name
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Rule" } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `policy:read` }
+    put:
+      tags: [policy]
+      summary: Replace the policy
+      description: Needs `policy:write` and a fresh sign-in. The body replaces every rule; live sessions are re-checked against it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: array, items: { $ref: "#/components/schemas/Rule" } }
+      responses:
+        "200":
+          description: Stored
+          content: { application/json: { schema: { type: object, properties: { rules: { type: integer } } } } }
+        "400": { $ref: "#/components/responses/Error", description: Rule names must be unique and non-empty }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `policy:write` }
+
+  /v1/grants:
+    post:
+      tags: [grants]
+      summary: Request access to a node
+      description: |
+        Evaluates the policy with the caller's current IdP groups. The grant comes back `approved`
+        (usable at once, expires after the rule's `max_ttl_secs`) or `pending` (waits for an approver).
+        `emergency: true` self-approves on rules that allow it, needs a fresh sign-in, and raises a
+        high-severity audit event.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GrantRequest" }
+      responses:
+        "200":
+          description: The new grant
+          content: { application/json: { schema: { $ref: "#/components/schemas/Grant" } } }
+        "400": { $ref: "#/components/responses/Error", description: A reason of 1-1000 chars is required }
+        "401": { $ref: "#/components/responses/Error", description: "The IdP session ended, or `step_up_required` for an emergency request" }
+        "403": { $ref: "#/components/responses/Error", description: Denied by policy; the message says why }
+        "404": { $ref: "#/components/responses/Error", description: No such node }
+    get:
+      tags: [grants]
+      summary: The caller's 20 most recent grants
+      responses:
+        "200":
+          description: Grants, newest first
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Grant" } } } }
+
+  /v1/grants/{id}:
+    get:
+      tags: [grants]
+      summary: Read a grant
+      description: Visible to its requester and to holders of `approvals:decide` on the node; anyone else gets 404.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: The grant
+          content: { application/json: { schema: { $ref: "#/components/schemas/Grant" } } }
+        "404": { $ref: "#/components/responses/Error", description: No such grant }
+
+  /v1/grants/{id}/{action}:
+    post:
+      tags: [grants]
+      summary: Approve, deny, revoke or review a grant
+      description: |
+        - `approve`, `deny`: `approvals:decide` on the node and a fresh sign-in; never your own request.
+        - `revoke`: the requester, or `sessions:kill` on the node. Ends the grant's live sessions.
+        - `review`: `approvals:decide` on the node; marks a break-glass grant as reviewed, never your own.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - { name: action, in: path, required: true, schema: { type: string, enum: [approve, deny, revoke, review] } }
+      responses:
+        "200":
+          description: The updated grant
+          content: { application/json: { schema: { $ref: "#/components/schemas/Grant" } } }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing permission, or deciding your own request }
+        "404": { $ref: "#/components/responses/Error", description: No such grant or unknown action }
+        "409": { $ref: "#/components/responses/Error", description: The grant is not in a state this action applies to }
+
+  /v1/approvals:
+    get:
+      tags: [grants]
+      summary: Approval queue
+      description: Needs `approvals:decide` (global or team). Pending requests first, then break-glass grants nobody has reviewed.
+      responses:
+        "200":
+          description: Queue
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Approval" } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `approvals:decide` }
+
+  /v1/connect:
+    get:
+      tags: [sessions]
+      summary: Open an SSH session (HTTP upgrade)
+      description: |
+        Used by `orbital proxy`. Send `Connection: upgrade` and `Upgrade: orbital-ssh`; after `101` the
+        connection is a raw byte pipe to the orchestrator's SSH relay, which expects an SSH client
+        authenticating with the device certificate. The grant must be the caller's, approved,
+        unexpired, for service `ssh`, and still allowed by policy.
+      parameters:
+        - { name: grant, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "101": { description: Switching protocols to `orbital-ssh` }
+        "400": { $ref: "#/components/responses/Error", description: Not an ssh grant }
+        "403": { $ref: "#/components/responses/Error", description: Grant belongs to someone else, is not approved, expired, or policy now denies it }
+        "404": { $ref: "#/components/responses/Error", description: No such grant }
+        "503": { $ref: "#/components/responses/Error", description: The node is not connected to this replica; try another replica }
+
+  /v1/terminal:
+    get:
+      tags: [sessions]
+      summary: Browser SSH terminal (WebSocket)
+      description: |
+        Portal sessions only: the `Origin` header must equal `ORBITAL_PUBLIC_URL`. Same grant checks as
+        `/v1/connect`, and the session is recorded the same way (protocol `ssh-web`).
+
+        Binary frames carry terminal bytes in both directions. Text frames carry JSON control messages:
+        client `{"resize": [cols, rows]}`; server `{"session": "<id>"}`, `{"viewers": ["<username>"]}`
+        and, last, `{"closed": "<reason>"}`.
+      security:
+        - cookieAuth: []
+      parameters:
+        - { name: grant, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: cols, in: query, schema: { type: integer, default: 80, minimum: 10, maximum: 500 } }
+        - { name: rows, in: query, schema: { type: integer, default: 24, minimum: 5, maximum: 200 } }
+      responses:
+        "101": { description: WebSocket established }
+        "400": { $ref: "#/components/responses/Error", description: Not an ssh grant }
+        "403": { $ref: "#/components/responses/Error", description: Origin mismatch, or the grant is not usable }
+        "404": { $ref: "#/components/responses/Error", description: No such grant }
+        "503": { $ref: "#/components/responses/Error", description: The node is not connected to this replica }
+
+  /v1/sessions:
+    get:
+      tags: [sessions]
+      summary: List sessions
+      description: Needs `audit:read` (global or team). The 200 most recent, live and ended, each with its grant's reason and SFTP file operations.
+      responses:
+        "200":
+          description: Sessions, newest first
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Session" } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `audit:read` }
+
+  /v1/sessions/{id}/kill:
+    post:
+      tags: [sessions]
+      summary: Kill a live session
+      description: Needs `sessions:kill` on the session's node. The user sees who ended it.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Kill requested
+          content: { application/json: { schema: { type: object, properties: { killed: { type: string, format: uuid } } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `sessions:kill` for this node }
+        "404": { $ref: "#/components/responses/Error", description: No live session with that id }
+
+  /v1/sessions/{id}/recording:
+    get:
+      tags: [sessions]
+      summary: Download a session recording
+      description: |
+        Needs `recordings:view` on the session's node. Each download is audited. The file is checked
+        against the SHA-256 stored when the session ended. Recordings live on the replica that relayed
+        the session.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: asciicast v2
+          content: { application/x-asciicast: { schema: { type: string } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `recordings:view` for this node }
+        "404": { $ref: "#/components/responses/Error", description: No such session, no recording, or the file is not on this replica }
+        "409": { $ref: "#/components/responses/Error", description: The file does not match its stored hash (audited as `recording.tampered`) }
+
+  /v1/sessions/{id}/live:
+    get:
+      tags: [sessions]
+      summary: Watch a live session (WebSocket)
+      description: |
+        Read-only. Portal sessions only (`Origin` must equal `ORBITAL_PUBLIC_URL`); needs
+        `recordings:view` on the node. The first binary frame is the scrollback, later ones are live
+        output; the stream ends with a text frame `{"closed": "session ended"}`. The session's user is
+        told who is watching, and the view is audited.
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "101": { description: WebSocket established }
+        "403": { $ref: "#/components/responses/Error", description: Origin mismatch or missing `recordings:view` }
+        "404": { $ref: "#/components/responses/Error", description: No live session with that id }
+        "409": { $ref: "#/components/responses/Error", description: The session runs on another replica; the message names it }
+
+  /v1/audit:
+    get:
+      tags: [audit]
+      summary: Read the audit log
+      description: Needs `audit:read`. Team-scoped readers see only events naming one of their team's nodes.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 100, minimum: 1, maximum: 1000 } }
+        - { name: kind, in: query, schema: { type: string }, description: "Prefix match on the event kind, e.g. `session.` or `grant.emergency`" }
+        - { name: session, in: query, schema: { type: string, format: uuid }, description: Only events about this session }
+      responses:
+        "200":
+          description: Events, newest first
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AuditEvent" } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `audit:read` }
+
+  /v1/devices:
+    get:
+      tags: [devices]
+      summary: List devices
+      description: The caller's own devices; all users' with `devices:write`.
+      responses:
+        "200":
+          description: Devices, oldest first
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Device" } } } }
+
+  /v1/devices/{id}:
+    delete:
+      tags: [devices]
+      summary: Revoke a device
+      description: Your own device, or any with `devices:write`. Deletes its API tokens and ends its live sessions.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Revoked
+          content: { application/json: { schema: { type: object, properties: { revoked: { type: string, format: uuid } } } } }
+        "404": { $ref: "#/components/responses/Error", description: No such device (or not yours, or already revoked) }
+
+  /v1/users/{username}/{action}:
+    post:
+      tags: [users]
+      summary: Disable or enable a user
+      description: |
+        Needs `rbac:write` and a fresh sign-in. `disable` takes effect without waiting for the IdP: the
+        user's tokens are deleted and their live sessions end.
+      parameters:
+        - { name: username, in: path, required: true, schema: { type: string } }
+        - { name: action, in: path, required: true, schema: { type: string, enum: [disable, enable] } }
+      responses:
+        "200":
+          description: Done
+          content:
+            application/json:
+              schema: { type: object, properties: { user: { type: string }, disabled: { type: boolean } } }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+        "404": { $ref: "#/components/responses/Error", description: No such user or unknown action }
+
+  /v1/rbac:
+    get:
+      tags: [rbac]
+      summary: Roles, bindings and the permission catalog
+      description: Needs `rbac:write`.
+      responses:
+        "200":
+          description: RBAC state
+          content: { application/json: { schema: { $ref: "#/components/schemas/Rbac" } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+
+  /v1/rbac/roles/{name}:
+    parameters:
+      - { name: name, in: path, required: true, schema: { type: string, pattern: "^[A-Za-z0-9._:/-]{1,64}$" } }
+    put:
+      tags: [rbac]
+      summary: Create or update a custom role
+      description: Needs `rbac:write` and a fresh sign-in.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [permissions]
+              properties:
+                permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+      responses:
+        "200":
+          description: Saved
+          content: { application/json: { schema: { type: object, properties: { role: { type: string } } } } }
+        "400": { $ref: "#/components/responses/Error", description: Bad role name or unknown permission }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+        "409": { $ref: "#/components/responses/Error", description: Built-in roles cannot be changed }
+    delete:
+      tags: [rbac]
+      summary: Delete a custom role
+      description: Needs `rbac:write` and a fresh sign-in. Its bindings go with it.
+      responses:
+        "200":
+          description: Deleted
+          content: { application/json: { schema: { type: object, properties: { deleted: { type: string } } } } }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+        "404": { $ref: "#/components/responses/Error", description: No such custom role }
+
+  /v1/rbac/bindings:
+    post:
+      tags: [rbac]
+      summary: Bind a role to an OIDC group
+      description: Needs `rbac:write` and a fresh sign-in. With `team`, the role's permissions cover only nodes labelled `team=<team>`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Binding" }
+      responses:
+        "200":
+          description: Bound (also when the binding already existed). `team` is `""` for a global binding.
+          content: { application/json: { schema: { $ref: "#/components/schemas/Binding" } } }
+        "400": { $ref: "#/components/responses/Error", description: Bad group or team name, or no such role }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+    delete:
+      tags: [rbac]
+      summary: Remove a binding
+      description: Needs `rbac:write` and a fresh sign-in. The binding is named in the request body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Binding" }
+      responses:
+        "200":
+          description: Removed
+          content: { application/json: { schema: { type: object, properties: { removed: { type: boolean } } } } }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `rbac:write` }
+        "404": { $ref: "#/components/responses/Error", description: No such binding }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: CLI token (`orb_...`) from `POST /v1/auth/exchange`.
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: orbital_session
+      description: Portal session. Non-GET requests must also send `x-orbital-csrf` (from `GET /v1/me`), else 403.
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+
+    Labels:
+      type: object
+      additionalProperties: { type: string }
+      examples: [{ env: prod, team: data }]
+
+    Permission:
+      type: string
+      enum: [nodes:read, nodes:write, policy:read, policy:write, audit:read, recordings:view, sessions:kill, approvals:decide, devices:write, rbac:write]
+
+    LoginResult:
+      type: object
+      required: [token, username, ssh_cert, known_hosts, expires_in]
+      properties:
+        token: { type: string, description: Bearer token }
+        username: { type: string }
+        ssh_cert: { type: string, description: OpenSSH user certificate for the device key }
+        known_hosts: { type: string, description: "known_hosts line for the relay, host alias `orbital`" }
+        expires_in: { type: integer, description: Seconds, for both token and certificate }
+
+    Me:
+      type: object
+      required: [id, username, groups, permissions, fresh, sso, replica]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        groups: { type: array, items: { type: string } }
+        permissions:
+          type: array
+          items:
+            type: object
+            required: [perm]
+            properties:
+              perm: { $ref: "#/components/schemas/Permission" }
+              team: { type: string, description: Absent when the permission is global }
+        csrf: { type: string, description: Portal sessions only; send it as `x-orbital-csrf` }
+        fresh: { type: boolean, description: "Portal sessions: whether step-up operations would pass right now. Always false for CLI tokens" }
+        sso: { type: boolean, description: Whether OIDC is configured }
+        replica: { type: string, description: The replica that answered }
+
+    Node:
+      type: object
+      required: [name, labels, services, cert_expires_at, online, stale]
+      properties:
+        name: { type: string }
+        labels: { $ref: "#/components/schemas/Labels" }
+        services:
+          type: object
+          description: Service name to local port, as chosen at install time
+          additionalProperties: { type: integer }
+          examples: [{ ssh: 22 }]
+        last_seen: { type: [string, "null"], format: date-time }
+        version: { type: [string, "null"] }
+        cert_expires_at: { type: string, format: date-time }
+        online: { type: boolean, description: Heartbeat within the last 90 seconds }
+        stale: { type: boolean, description: Not seen for ORBITAL_STALE_DAYS }
+
+    JoinToken:
+      type: object
+      required: [token, url, expires_in, command]
+      properties:
+        token: { type: string }
+        url: { type: string, format: uri, description: Agent download URL (`/dl/<token>`) }
+        expires_in: { type: integer, const: 3600 }
+        command: { type: string, description: Shell one-liner that downloads and installs the agent }
+
+    Rule:
+      type: object
+      required: [name, groups]
+      properties:
+        name: { type: string }
+        groups: { type: array, items: { type: string }, description: "OIDC groups the rule applies to; `*` is any signed-in user" }
+        node_labels:
+          allOf: [{ $ref: "#/components/schemas/Labels" }]
+          description: "Every label must match; value `*` means the label is present with any value. Empty matches every node"
+        services: { type: array, items: { type: string }, default: [ssh] }
+        logins:
+          type: array
+          items: { type: string }
+          description: "Allowed local logins. `{{user.username}}` expands to the Orbital username, never to `root`"
+        require_approval: { type: boolean, default: false }
+        emergency: { type: boolean, default: false, description: The requester may self-approve with a break-glass request }
+        max_ttl_secs: { type: integer, default: 3600 }
+
+    GrantRequest:
+      type: object
+      required: [node, reason]
+      properties:
+        node: { type: string }
+        service: { type: string, default: ssh }
+        login: { type: string, description: Defaults to the caller's username }
+        reason: { type: string, minLength: 1, maxLength: 1000 }
+        emergency: { type: boolean, default: false }
+
+    Grant:
+      type: object
+      required: [id, user_id, node_id, node_name, service, login, reason, status, emergency, node_labels, username, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        username: { type: string, description: The requester }
+        node_id: { type: string, format: uuid }
+        node_name: { type: string }
+        node_labels: { $ref: "#/components/schemas/Labels" }
+        service: { type: string }
+        login: { type: string }
+        reason: { type: string }
+        status: { type: string, enum: [pending, approved, denied, revoked] }
+        emergency: { type: boolean }
+        expires_at: { type: [string, "null"], format: date-time, description: Set once approved. An approved grant past this time is unusable }
+        created_at: { type: string, format: date-time }
+        reviewed_by: { type: [string, "null"], description: Who reviewed a break-glass grant }
+
+    Approval:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user: { type: string }
+        node: { type: string }
+        login: { type: string }
+        reason: { type: string }
+        rule: { type: string }
+        status: { type: string, enum: [pending, approved, denied, revoked] }
+        emergency: { type: boolean }
+        ttl_secs: { type: integer }
+        created_at: { type: string, format: date-time }
+        live_session: { type: [string, "null"], format: uuid, description: A session currently using the grant }
+
+    Session:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        grant_id: { type: [string, "null"], format: uuid }
+        user_id: { type: [string, "null"], format: uuid }
+        node_id: { type: [string, "null"], format: uuid }
+        node_name: { type: string }
+        username: { type: string }
+        login: { type: string }
+        protocol: { type: string, description: "`ssh` (CLI, including SFTP) or `ssh-web` (browser terminal)", examples: [ssh] }
+        replica: { type: string }
+        emergency: { type: boolean }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time, description: Null while the session is live }
+        end_reason: { type: [string, "null"] }
+        kill_requested: { type: [string, "null"], description: Username that asked for the kill }
+        recording_path: { type: [string, "null"] }
+        recording_sha256: { type: [string, "null"] }
+        reason: { type: [string, "null"], description: The grant's reason }
+        files:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              op: { type: string }
+              path: { type: string }
+              path2: { type: [string, "null"], description: Second path of a rename }
+              bytes: { type: integer }
+              at: { type: string, format: date-time }
+
+    AuditEvent:
+      type: object
+      required: [id, at, kind, severity, data]
+      properties:
+        id: { type: integer }
+        at: { type: string, format: date-time }
+        kind: { type: string, examples: [session.started] }
+        severity: { type: string, enum: [info, warn, high] }
+        actor: { type: [string, "null"] }
+        data: { type: object, additionalProperties: true }
+
+    Device:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        user: { type: string }
+        name: { type: string }
+        fingerprint: { type: string }
+        created_at: { type: string, format: date-time }
+        last_used: { type: [string, "null"], format: date-time }
+        revoked_at: { type: [string, "null"], format: date-time }
+
+    Binding:
+      type: object
+      required: [group, role]
+      properties:
+        group: { type: string, pattern: "^[A-Za-z0-9._:/-]{1,64}$" }
+        role: { type: string }
+        team: { type: [string, "null"], description: Omit or null for a global binding }
+
+    Rbac:
+      type: object
+      required: [catalog, roles, bindings]
+      properties:
+        catalog: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+        roles:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              permissions: { type: array, items: { $ref: "#/components/schemas/Permission" } }
+              builtin: { type: boolean }
+        bindings: { type: array, items: { $ref: "#/components/schemas/Binding" } }

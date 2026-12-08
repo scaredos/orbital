@@ -23,13 +23,20 @@ All settings are flags or `ORBITAL_*` env vars (`orbital-orchestrator --help`). 
 | `ORBITAL_TLS_SANS` | Names for the self-issued certs (agent listener, and the portal when no BYO cert) |
 | `ORBITAL_TLS_CERT` / `ORBITAL_TLS_KEY` | BYO portal certificate (PEM files) |
 | `ORBITAL_KEK_FILE` | 32-byte key (64 hex chars) that seals CA keys in Postgres. Mount as a Docker secret. Every replica needs the same one |
+| `ORBITAL_CA_ALGORITHM` | Agent-channel CA: `ml-dsa-65` (default) or `ecdsa-p256`. Applies when the CA is first created; an existing CA keeps its algorithm. Agents generate matching keys. The self-issued portal cert always uses a separate ECDSA CA (browsers don't accept ML-DSA yet), so `ca.pem` is ECDSA |
 | `ORBITAL_OIDC_ISSUER`, `_CLIENT_ID`, `_CLIENT_SECRET`, `_GROUPS_CLAIM` | OIDC provider. Redirect URI: `<PUBLIC_URL>/v1/auth/callback` |
+| `ORBITAL_OIDC_SCOPES` | Scopes requested besides `openid` (default `email,profile,offline_access`). `offline_access` gets the refresh token that live revocation needs from Okta, Entra and most others; remove it for an IdP that rejects it (Google) or doesn't need it (Keycloak refuses it, failing every login, for users without the `offline_access` role). The log warns when a login returns no refresh token |
+| `ORBITAL_CLIENT_IP_HEADER` | Behind a reverse proxy: the header with the real client address, e.g. `x-forwarded-for` (last entry is used). Used for the break-glass throttle and audit. Leave unset if clients can reach the orchestrator directly |
+| `ORBITAL_RETENTION_DAYS` | Delete ended sessions, their recordings, old grants and audit events after this many days. Default `0` keeps everything |
 | `ORBITAL_ADMIN_GROUP` | OIDC group bound to the built-in `admin` role |
 | `ORBITAL_ADMIN_PASSWORD` | Enables the break-glass local admin (`orbital login --local`) |
 | `ORBITAL_WEBHOOK_URL`, `ORBITAL_WEBHOOK_SECRET` | Every audit event is POSTed as JSON, signed `X-Orbital-Signature: sha256=<hmac>` |
 
 Every audit event is also written to stdout as one JSON line (`{"audit": {...}}`) for your log shipper.
 Recordings (`*.cast`, asciicast v2) live in `$ORBITAL_DATA_DIR/recordings`; each session row stores the file's SHA-256.
+
+`/healthz` returns 200 only while Postgres answers. On SIGTERM the orchestrator ends its live sessions with a
+visible reason and waits up to 10 seconds for their recordings to be finalized, so give it at least that long to stop.
 
 When the portal uses its self-issued certificate, hand users `$ORBITAL_DATA_DIR/ca.pem` and have them run
 `orbital login https://orbital.example.com --ca ca.pem`.
@@ -59,7 +66,7 @@ self-approve with `orbital ssh --emergency` (high-severity audit + webhook, sess
 Portal sign-in sets an HttpOnly, `SameSite=Strict` session cookie (8h max, 30 min idle); every
 state-changing request carries the session's CSRF token. Approving or denying, break-glass, and
 policy or role changes need a fresh SSO login: the portal sends the user back to the IdP with
-`max_age=300` first. CLI tokens are device-bound and skip that step.
+`max_age=300` first. CLI tokens get the same check: the CLI reopens the browser for a fresh sign-in and retries.
 
 Permissions: `nodes:read nodes:write policy:read policy:write audit:read recordings:view
 sessions:kill approvals:decide devices:write rbac:write`. The built-in roles `admin`, `team-admin`,

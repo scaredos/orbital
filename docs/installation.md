@@ -1,0 +1,164 @@
+# Installation
+
+How to run Orbital against your own identity provider and hosts. For a throwaway local stack, see the
+[quickstart](quickstart.md).
+
+> Orbital is pre-alpha. There are no release binaries or published images yet, so you build from this
+> repository, and it has not been hardened for production. Known gaps include key rotation and backup,
+> recording storage shared between replicas, and metrics.
+
+## What you need
+
+| | |
+|---|---|
+| Orchestrator | A Linux container or host, reachable by users on one port (default 8443, HTTPS: API and portal) and by agents on another (default 8444, mTLS) |
+| Database | PostgreSQL (the dev stack uses 16). Migrations run at startup |
+| Identity provider | Any OIDC provider that can put the user's groups in the ID token |
+| Nodes | Linux, x86_64 or aarch64, running sshd. Outbound access to the orchestrator's agent port; no inbound ports |
+| Workstations | OpenSSH client and the `orbital` CLI (Linux, macOS, Windows) |
+
+## 1. Build
+
+The [`Dockerfile`](../Dockerfile) builds the portal and all three binaries as static musl executables:
+
+```bash
+docker build --target orchestrator -t orbital/orchestrator .
+```
+
+The image contains `orbital-orchestrator` and one stock agent binary for the architecture it was built
+on, in `/usr/share/orbital/agents/orbital-agent-<arch>`. To enroll nodes of the other architecture,
+build the agent for it and add the file to that directory (`ORBITAL_AGENT_DIR`).
+
+To build the CLI for a workstation, with a Rust toolchain:
+
+```bash
+cargo build --release -p orbital-cli   # produces target/release/orbital
+```
+
+Building the orchestrator outside Docker needs the portal first, because it is embedded at compile time:
+`cd web && npm ci && npm run build`, then `cargo build --release -p orbital-orchestrator`.
+
+## 2. Register Orbital with your identity provider
+
+Create an OIDC client (confidential, authorization-code flow) with:
+
+- Redirect URI: `<public URL>/v1/auth/callback`
+- A claim listing the user's groups in the ID token. Orbital reads `groups` by default
+  (`ORBITAL_OIDC_GROUPS_CLAIM`); a leading `/` on a group name is dropped.
+- Refresh tokens enabled. Orbital re-reads each user's groups every minute through the refresh token,
+  which is how removing someone from a group ends their open sessions. By default Orbital requests the
+  `offline_access` scope for this; see `ORBITAL_OIDC_SCOPES` in the
+  [configuration reference](../deploy/README.md#orchestrator-configuration) for providers that reject
+  it (Google) or do not need it (Keycloak).
+
+Decide which group administers Orbital. Members of `ORBITAL_ADMIN_GROUP` (default `orbital-admins`) get
+the built-in `admin` role.
+
+## 3. Run the orchestrator
+
+Generate the key-encryption key once and keep it safe: it seals the CA keys stored in Postgres, and
+every replica needs the same one. Losing it means re-enrolling every node.
+
+```bash
+openssl rand -hex 32 > kek
+```
+
+```bash
+docker run -d --name orbital \
+  -p 8443:8443 -p 8444:8444 \
+  -v orbital-data:/var/lib/orbital \
+  -v "$PWD/kek:/run/secrets/orbital_kek:ro" \
+  -e ORBITAL_DATABASE_URL=postgres://orbital:<password>@db.example.com/orbital \
+  -e ORBITAL_PUBLIC_URL=https://orbital.example.com:8443 \
+  -e ORBITAL_AGENT_URL=orbital.example.com:8444 \
+  -e ORBITAL_TLS_SANS=orbital.example.com \
+  -e ORBITAL_KEK_FILE=/run/secrets/orbital_kek \
+  -e ORBITAL_OIDC_ISSUER=https://idp.example.com/realms/main \
+  -e ORBITAL_OIDC_CLIENT_ID=orbital \
+  -e ORBITAL_OIDC_CLIENT_SECRET=<client secret> \
+  -e ORBITAL_ADMIN_GROUP=orbital-admins \
+  orbital/orchestrator
+```
+
+The container runs as uid 10001, which must be able to read the mounted `kek` file.
+
+Every setting is a flag or an `ORBITAL_*` variable; `orbital-orchestrator --help` lists them and
+[`deploy/README.md`](../deploy/README.md#orchestrator-configuration) explains the important ones. Points
+that are easy to get wrong:
+
+- `ORBITAL_PUBLIC_URL` must be exactly what users type in the browser. The OIDC redirect, agent
+  download links and the portal's WebSocket origin check all use it.
+- **TLS.** Without `ORBITAL_TLS_CERT`/`ORBITAL_TLS_KEY` the portal serves a certificate from Orbital's
+  own CA, covering `ORBITAL_TLS_SANS`. Users then need `<data dir>/ca.pem` (see step 4). With your own
+  certificate they need nothing. The agent port always uses Orbital's CA; agents pin it at enrollment.
+- **Behind a reverse proxy**, set `ORBITAL_CLIENT_IP_HEADER`, or every break-glass attempt appears to
+  come from the proxy and the throttle locks everyone out together.
+- **Break-glass.** `ORBITAL_ADMIN_PASSWORD` enables a local `admin` account for when the IdP is down.
+  Each use raises a high-severity audit event. Leave it unset to disable the account.
+- **Health and shutdown.** Probe `/healthz`. Allow at least 10 seconds for a stop, so live sessions are
+  closed and their recordings finalized.
+
+### More than one replica
+
+Run each replica with the same database and KEK, and its own `ORBITAL_REPLICA_ID`, `ORBITAL_AGENT_URL`
+and, if users reach replicas directly, `ORBITAL_PUBLIC_URL`. Agents learn the replica list and keep a
+tunnel to each. A session needs a replica holding a tunnel to the node; a replica without one answers
+503. Recordings are written to the data directory of the replica that relayed the session, so mount
+the same volume on every replica, as the dev compose file does.
+
+## 4. Install the CLI and sign in
+
+Put the `orbital` binary on your `PATH`, then:
+
+```bash
+orbital login https://orbital.example.com:8443
+```
+
+Add `--ca ca.pem` if the portal uses Orbital's self-issued certificate. The first member of the admin
+group to sign in can then write a policy (see [usage](usage.md#policy)); until one exists, nobody can
+reach anything.
+
+## 5. Add a node
+
+With `nodes:write`, run `orbital node add` (or use **Add node** in the portal). It prints a one-liner:
+
+```bash
+curl -fsSL 'https://orbital.example.com:8443/dl/join_...?arch='$(uname -m) -o orbital-agent && chmod +x orbital-agent && sudo ./orbital-agent install
+```
+
+Run it on the host within the hour; the token is single use. The downloaded binary already carries the
+orchestrator addresses, the CA fingerprint and the token. The installer asks for a node name, labels
+and which listening ports to expose, then:
+
+- enrolls and stores a 30-day client certificate, renewed automatically,
+- creates an unprivileged `orbital` user and installs `/opt/orbital/orbital-agent`,
+- adds Orbital's SSH CA to sshd's trusted user CAs (skip with `--no-sshd`),
+- installs and starts a systemd service (skip with `--no-service`, then start `orbital-agent run` yourself).
+
+For unattended installs every prompt has a flag:
+
+```bash
+sudo ./orbital-agent install -y --name db-prod-02 --label env=prod --label team=data --expose ssh=22
+```
+
+| Flag | Meaning |
+|---|---|
+| `-y`, `--yes` | Accept defaults, never prompt |
+| `--name <name>` | Node name (default: the hostname) |
+| `--label k=v` | Node label, repeatable. Labels pinned on the join token win |
+| `--expose name=port` | Service to expose, repeatable (default with `-y`: `ssh=22`) |
+| `--no-service` | Do not install the systemd unit |
+| `--no-sshd` | Do not touch sshd's configuration |
+| `--config-dir`, `--state-dir` | Default `/etc/orbital` and `/var/lib/orbital` |
+
+The agent only ever forwards to the ports chosen here, and verifies an orchestrator-signed grant on
+every stream.
+
+To take a node out: `orbital node rm <name>` revokes its certificate and outstanding grants, and
+`sudo /opt/orbital/orbital-agent uninstall` on the host removes the agent, its service, its
+configuration and the sshd change.
+
+## Upgrading
+
+Rebuild the image and restart the orchestrator; database migrations apply at startup. There is no
+agent self-update yet.

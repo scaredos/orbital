@@ -13,7 +13,7 @@ SSH, HTTPS, RDP and VNC to any host without a VPN, without open inbound ports, a
 </div>
 
 > [!WARNING]
-> Orbital is in early design and development. Nothing here is production-ready yet. The design is settled, the code is being written. Star or watch the repo to follow along.
+> Orbital is pre-alpha. SSH access (CLI and browser), approvals, recording and the portal work end to end; HTTPS apps, RDP/VNC and generic TCP are not built yet, and nothing here is production-ready. Star or watch the repo to follow along.
 
 ---
 
@@ -46,7 +46,17 @@ Traditional VPNs hand out network access. Orbital hands out **access to one serv
 3. **The orchestrator** issues a short-lived, signed grant and relays the session through the agent's tunnel. The agent independently verifies every grant and only exposes the services you chose at install time.
 4. **Everything is logged**: who, what, when, why, how long, and for SSH, exactly what was typed and printed.
 
+## Documentation
+
+- [Quickstart](docs/quickstart.md): a full stack on your machine and a first recorded session
+- [Installation](docs/installation.md): orchestrator, identity provider, nodes
+- [Usage](docs/usage.md): the CLI and the portal, day to day
+- [Configuration, policy and roles](deploy/README.md)
+- [API reference](docs/openapi.yaml) (OpenAPI 3.1)
+
 ## Features
+
+What Orbital is designed to do. The [roadmap](#roadmap) says which parts exist today.
 
 ### Access
 | | |
@@ -73,38 +83,31 @@ Traditional VPNs hand out network access. Orbital hands out **access to one serv
 - Approval queue, break-glass alerts, signed webhooks, JSON audit stream for your SIEM
 - Fine-grained RBAC with built-in admin, team-admin, auditor and read-only roles
 
-## Adding a node (planned UX)
+## Adding a node
+
+`orbital node add` (or **Add node** in the portal) prints a one-time command to run on the host:
 
 ```bash
-curl -fsSL https://orbital.example.com/dl/<one-time-token> -o orbital-agent
-chmod +x orbital-agent
-sudo ./orbital-agent install
+curl -fsSL 'https://orbital.example.com/dl/<one-time-token>?arch='$(uname -m) -o orbital-agent && chmod +x orbital-agent && sudo ./orbital-agent install
 ```
 
-```
-? Node name (db-prod-02)
-? Labels  env=prod, team=data
-? Expose services  found listening:
-  ◉ 22    sshd       → ssh
-  ◉ 5432  postgres   → postgres
-  ◯ 9100  node_exp
-? Trust Orbital SSH CA in sshd? Yes
-? Install systemd service? Yes
-✓ enrolled · cert valid 30d · tunnel up
-```
+The installer asks for a node name, labels and which listening ports to expose, enrolls the host, makes
+sshd trust the Orbital SSH CA and installs a systemd service. Every prompt has a flag
+(`-y --name … --label … --expose ssh=22`) for Ansible, cloud-init and friends. Details in
+[installation](docs/installation.md#5-add-a-node).
 
-Every prompt has a flag (`-y --name … --label … --expose ssh=22`) for Ansible, cloud-init and friends.
-
-## Connecting (planned UX)
+## Connecting
 
 ```bash
-orbital login          # SSO in your browser, once a day
-orbital setup          # one-time: wires *.orbital into ~/.ssh/config
+orbital login https://orbital.example.com   # SSO in your browser; lasts 8 hours
+orbital setup                               # one-time: wires *.orbital into ~/.ssh/config
 
 ssh deploy@web-01.orbital
-# orbital: reason for access? Deploy hotfix 4.12.1
+# Reason for accessing deploy@web-01: Deploy hotfix 4.12.1
 # deploy@web-01:~$
 ```
+
+More in [usage](docs/usage.md).
 
 ## Portal
 
@@ -119,17 +122,20 @@ crates/
   proto/          wire protocol shared by agent and orchestrator
   agent/          host daemon + interactive installer (orbital-agent)
   orchestrator/   API, portal, tunnels, SSH recording proxy, policy, CA
-  cli/            user CLI (orbital login | ssh | proxy | setup)
+  cli/            user CLI (orbital login | ssh | proxy | setup | admin commands)
 web/              portal (React + TypeScript), embedded into the orchestrator
-deploy/           docker-compose and container images
+deploy/           docker-compose stack, end-to-end test, configuration reference
+docs/             quickstart, installation, usage, OpenAPI spec
 ```
 
 ## Roadmap
 
 - [x] **Core.** Enrollment, tunnels, SSO, policy, approvals, recorded SSH via CLI, docker-compose
-- [ ] **Portal.** Full web UI and browser SSH terminal
+- [x] **Portal.** Full web UI, browser SSH terminal, live view, roles
 - [ ] **HTTPS apps.** Wildcard app proxy with request logs
 - [ ] **Desktops.** RDP/VNC through guacd with recording
+- [ ] **Any TCP.** `orbital proxy` for databases and other TCP services
+- [ ] **Production readiness.** Key rotation and backup, shared recording storage, release binaries and images, agent self-update, metrics, TPM / Secure Enclave device keys
 - [ ] **Later.** ACME DNS-01 certificates, direct peer-to-peer data path, Windows & macOS agents
 
 ## Contributing

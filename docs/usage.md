@@ -1,0 +1,140 @@
+# Usage
+
+Day-to-day use of the `orbital` CLI and the portal. Setup is in [installation](installation.md); every
+command here maps onto the [API](openapi.yaml).
+
+## Signing in
+
+```bash
+orbital login https://orbital.example.com   # the URL is remembered; later just `orbital login`
+```
+
+Your browser opens for SSO. The CLI keeps a device key in `~/.orbital` and receives an API token and an
+SSH certificate for that key, both valid for eight hours. When they expire, the next command signs you
+in again by itself.
+
+| | |
+|---|---|
+| `--ca ca.pem` | Trust this CA for the orchestrator (when it uses its self-issued certificate) |
+| `--local` | Break-glass local admin; the password comes from `ORBITAL_ADMIN_PASSWORD` or a prompt |
+
+## Connecting
+
+```bash
+orbital ls                                  # nodes you can see: name, online/offline/stale, labels, services
+orbital ssh web-01                          # log in as your own username
+orbital ssh deploy@web-01                   # or as another login your rules allow
+orbital ssh deploy@web-01 -- systemctl status app
+```
+
+Every connection needs a reason. The CLI asks for it, or takes `--reason "..."` / `ORBITAL_REASON`.
+What happens next depends on the rule that matches:
+
+- **Allowed**: you are connected. The grant lasts for the rule's time limit and is reused for further
+  connections to the same `login@node` until it expires.
+- **Needs approval**: the CLI waits, up to 30 minutes, until an approver decides.
+- **Denied**: the CLI says why (no matching rule, login not allowed, ...).
+
+Sessions are recorded, and end by themselves when the grant expires, is revoked, your device is
+revoked, or you lose the group that allowed them.
+
+### Plain ssh, scp, sftp, rsync
+
+```bash
+orbital setup            # once: adds a `Host *.orbital` block to ~/.ssh/config
+ssh deploy@web-01.orbital
+scp build.tar.gz deploy@web-01.orbital:/srv/
+```
+
+Anything that uses OpenSSH now works through Orbital, including VS Code Remote-SSH. A terminal prompt
+asks for the reason; for tools without a terminal, set `ORBITAL_REASON`. SFTP uploads, downloads,
+renames and deletes are logged per file with the session.
+
+### Emergency access
+
+```bash
+orbital ssh deploy@db-01 --emergency --reason "prod down, on-call"
+```
+
+On rules marked `emergency`, this approves your own request without waiting. It needs a fresh sign-in,
+raises a high-severity audit event and webhook, flags the session, and stays in the approval queue
+until someone else reviews it.
+
+## Approving
+
+Needs `approvals:decide`, and a sign-in from the last five minutes (the CLI reopens the browser when
+needed). Nobody can approve or review their own request.
+
+```bash
+orbital approvals        # pending requests, then unreviewed emergency grants
+orbital approve <id>
+orbital deny <id>
+orbital revoke <id>      # withdraw a grant, yours or (with sessions:kill) anyone's; ends its sessions
+```
+
+## Oversight
+
+```bash
+orbital sessions                       # live and recent sessions, with reason and file transfers
+orbital kill <session id>              # end a live session; the user sees who did it
+orbital audit --limit 50               # newest audit events
+orbital audit --kind session.          # filter by kind prefix
+```
+
+Recordings are replayed in the portal's Audit page, and live sessions can be watched there read-only;
+the user is shown who is watching. Audit event kinds include `user.login`, `grant.requested`,
+`grant.approved`, `grant.denied`, `grant.emergency`, `session.started`, `session.ended`,
+`session.killed`, `policy.updated`, `node.enrolled`, `node.removed`, `device.revoked`,
+`auth.breakglass` and `recording.viewed`.
+
+## Administration
+
+### Policy
+
+```bash
+orbital policy                # print the current rules
+orbital policy rules.json     # replace them all (policy:write, fresh sign-in)
+```
+
+A policy is a JSON array of rules, default deny. Rule fields and an example are in
+[`deploy/README.md`](../deploy/README.md#policy). Replacing the policy re-checks live sessions against
+it at once.
+
+### Nodes
+
+```bash
+orbital node add              # print a one-time install command (see installation)
+orbital node rm <name>        # revoke the node's certificate and outstanding grants
+```
+
+### Devices and users
+
+```bash
+orbital devices                       # your devices (all devices with devices:write)
+orbital devices --revoke <id>         # a lost laptop: its token and sessions end now
+orbital user <username>               # disable a user now, without waiting for the IdP
+orbital user <username> --enable
+```
+
+### Roles
+
+Roles, their permissions and which OIDC groups hold them are managed on the portal's Roles page; see
+[`deploy/README.md`](../deploy/README.md#portal-sessions-and-roles).
+
+## The portal
+
+Open the orchestrator's URL in a browser and sign in with SSO. It offers everything above plus a
+browser SSH terminal: nodes and add-node, access requests, the approval queue, audit with session
+replay, live view, the policy editor and roles. Browser sessions go through the same relay as
+`orbital ssh`, so they are approved, recorded and revocable in the same way.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `ORBITAL_URL` | Orchestrator URL, overriding the remembered one |
+| `ORBITAL_REASON` | Reason for access, instead of the prompt |
+| `ORBITAL_HOME` | Where the CLI keeps its state (default `~/.orbital`) |
+| `ORBITAL_ADMIN_PASSWORD` | Password for `orbital login --local` |
+| `ORBITAL_BROWSER=none` | Print the sign-in URL instead of opening a browser |
+| `ORBITAL_NO_RELOGIN` | Fail instead of signing in again when the session has expired (for scripts) |
