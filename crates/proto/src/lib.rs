@@ -48,6 +48,9 @@ pub struct AgentTrailer {
     /// hex sha256 of the orchestrator's internal CA certificate (DER)
     pub ca_fingerprint: String,
     pub join_token: String,
+    /// Key algorithm the agent uses for its own cert ("ml-dsa-65" | "ecdsa-p256"); empty = ecdsa-p256.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_alg: String,
 }
 
 // ---------------------------------------------------------------- framing
@@ -263,6 +266,7 @@ mod tests {
             orch_urls: vec!["orch:8444".into()],
             ca_fingerprint: "ab".repeat(32),
             join_token: "tok".into(),
+            key_alg: "ml-dsa-65".into(),
         };
         let json = serde_json::to_vec(&t).unwrap();
         let out = append_trailer(&bin, &json);

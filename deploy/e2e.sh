@@ -42,6 +42,9 @@ $DC exec -d host runuser -u orbital -- /opt/orbital/orbital-agent run
 online() { as alice orbital ls | grep -E '^test +online'; }
 retry 20 online >/dev/null || fail "node never came online"
 pass "node 'test' enrolled and online"
+$DC logs orchestrator 2>&1 | grep -q "agent CA: ml-dsa-65" || fail "agent CA is not ML-DSA-65"
+$DC exec -T host grep -q 'key_alg = "ml-dsa-65"' /etc/orbital/config.toml || fail "agent did not use an ML-DSA key"
+pass "agent channel uses an ML-DSA-65 CA and agent key"
 
 echo "== orbital ssh"
 out=$(as alice orbital ssh test --reason "e2e" -- whoami)

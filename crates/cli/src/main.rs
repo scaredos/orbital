@@ -84,6 +84,13 @@ enum Cmd {
         #[arg(long)]
         revoke: Option<String>,
     },
+    /// Disable a user now: their tokens are revoked and live sessions killed
+    User {
+        username: String,
+        /// re-enable instead
+        #[arg(long)]
+        enable: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -145,10 +152,17 @@ impl Config {
     }
 }
 
-struct Unauthorized;
+struct Unauthorized {
+    /// the server wants a sign-in from the last few minutes for this action
+    step_up: bool,
+}
 impl std::fmt::Display for Unauthorized {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "not signed in or session expired: run `orbital login`")
+        if self.step_up {
+            write!(f, "this action needs you to sign in again")
+        } else {
+            write!(f, "not signed in or session expired: run `orbital login`")
+        }
     }
 }
 impl std::fmt::Debug for Unauthorized {
@@ -174,7 +188,7 @@ async fn api(method: reqwest::Method, p: &str, body: Option<Value>) -> Result<Va
     let status = resp.status();
     let v: Value = resp.json().await.unwrap_or(Value::Null);
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(Unauthorized.into());
+        return Err(Unauthorized { step_up: v["error"] == "step_up_required" }.into());
     }
     if !status.is_success() {
         bail!("{}: {}", status, v["error"].as_str().unwrap_or("request failed"));
@@ -186,8 +200,9 @@ async fn api(method: reqwest::Method, p: &str, body: Option<Value>) -> Result<Va
 async fn api_relogin(method: reqwest::Method, p: &str, body: Option<Value>) -> Result<Value> {
     match api(method.clone(), p, body.clone()).await {
         Err(e) if e.is::<Unauthorized>() && std::env::var("ORBITAL_NO_RELOGIN").is_err() => {
-            eprintln!("session expired, signing in again...");
-            login(None, None, false).await?;
+            let step_up = e.downcast_ref::<Unauthorized>().is_some_and(|u| u.step_up);
+            eprintln!("{}, signing in again...", if step_up { "this action needs a fresh sign-in" } else { "session expired" });
+            login(None, None, false, step_up).await?;
             api(method, p, body).await
         }
         r => r,
@@ -254,7 +269,8 @@ async fn wait_for_callback(listener: tokio::net::TcpListener, state: &str) -> Re
     }
 }
 
-async fn login(url: Option<String>, ca: Option<PathBuf>, local: bool) -> Result<()> {
+/// `step_up`: ask the IdP to re-authenticate instead of reusing its browser session.
+async fn login(url: Option<String>, ca: Option<PathBuf>, local: bool, step_up: bool) -> Result<()> {
     let mut c = Config::load();
     if let Some(u) = url {
         c.url = u.trim_end_matches('/').to_string();
@@ -277,7 +293,7 @@ async fn login(url: Option<String>, ca: Option<PathBuf>, local: bool) -> Result<
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let state = hex(&rand::random::<[u8; 16]>());
-        let login_url = format!("{}/v1/auth/login?cli_port={port}&cli_state={state}", c.url);
+        let login_url = format!("{}/v1/auth/login?cli_port={port}&cli_state={state}&step_up={step_up}", c.url);
         eprintln!("Opening your browser to sign in. If it doesn't open, visit:\n  {login_url}");
         open_browser(&login_url);
         let code = tokio::time::timeout(Duration::from_secs(600), wait_for_callback(listener, &state)).await.context("login timed out")??;
@@ -333,7 +349,7 @@ async fn get_grant(node: &str, login: Option<String>, reason: Option<String>, em
     let mut cache: GrantCache = std::fs::read(path("grants.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if let Some(id) = cache.0.get(&key) {
         if let Ok(g) = api(reqwest::Method::GET, &format!("/v1/grants/{id}"), None).await {
-            let fresh = g["expires_at"].as_str().and_then(|e| chrono_secs_left(e)).unwrap_or(0) > 30;
+            let fresh = g["expires_at"].as_str().and_then(chrono_secs_left).unwrap_or(0) > 30;
             if g["status"] == "approved" && fresh {
                 return Ok(id.clone());
             }
@@ -494,7 +510,7 @@ async fn main() {
 async fn run(cli: Cli) -> Result<i32> {
     use reqwest::Method as M;
     match cli.cmd {
-        Cmd::Login { url, ca, local } => login(url, ca, local).await?,
+        Cmd::Login { url, ca, local } => login(url, ca, local, false).await?,
         Cmd::Ssh { target, reason, emergency, command } => return cmd_ssh(target, reason, emergency, command).await,
         Cmd::Proxy { grant, target } => cmd_proxy(grant, target).await?,
         Cmd::Setup => cmd_setup()?,
@@ -530,6 +546,10 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Devices { revoke: Some(id) } => print(&api_relogin(M::DELETE, &format!("/v1/devices/{id}"), None).await?),
         Cmd::Devices { revoke: None } => print(&api_relogin(M::GET, "/v1/devices", None).await?),
+        Cmd::User { username, enable } => {
+            let action = if enable { "enable" } else { "disable" };
+            print(&api_relogin(M::POST, &format!("/v1/users/{username}/{action}"), None).await?)
+        }
     }
     Ok(0)
 }

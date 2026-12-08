@@ -11,6 +11,8 @@ x-orch-env: &orch-env
   ORBITAL_OIDC_ISSUER: http://keycloak:8080/realms/orbital
   ORBITAL_OIDC_CLIENT_ID: orbital
   ORBITAL_OIDC_CLIENT_SECRET: orbital-dev-secret
+  # Keycloak issues refresh tokens without offline_access, and refuses it for users lacking that role
+  ORBITAL_OIDC_SCOPES: email,profile
   ORBITAL_ADMIN_GROUP: orbital-admins
   ORBITAL_ADMIN_PASSWORD: ${ORBITAL_ADMIN_PASSWORD:-}
   ORBITAL_WEBHOOK_URL: ${ORBITAL_WEBHOOK_URL:-}

@@ -44,6 +44,9 @@ pub struct Config {
     pub kek_file: Option<String>,
     #[arg(long, env = "ORBITAL_KEK", hide_env_values = true)]
     pub kek: Option<String>,
+    /// X.509 algorithm for the agent CA, used when it is first created (existing CAs keep theirs)
+    #[arg(long, env = "ORBITAL_CA_ALGORITHM", value_enum, default_value = "ml-dsa-65")]
+    pub ca_algorithm: keys::CaAlgorithm,
     #[arg(long, env = "ORBITAL_OIDC_ISSUER")]
     pub oidc_issuer: Option<String>,
     #[arg(long, env = "ORBITAL_OIDC_CLIENT_ID", default_value = "orbital")]
@@ -52,6 +55,18 @@ pub struct Config {
     pub oidc_client_secret: Option<String>,
     #[arg(long, env = "ORBITAL_OIDC_GROUPS_CLAIM", default_value = "groups")]
     pub oidc_groups_claim: String,
+    /// Scopes requested besides `openid`. `offline_access` is what makes most IdPs (Okta, Entra) issue the
+    /// refresh token live revocation depends on; drop it for an IdP that rejects it (Google, Keycloak
+    /// users without the offline_access role).
+    #[arg(long, env = "ORBITAL_OIDC_SCOPES", value_delimiter = ',', default_value = "email,profile,offline_access")]
+    pub oidc_scopes: Vec<String>,
+    /// Header carrying the real client address when the portal sits behind a reverse proxy, e.g.
+    /// x-forwarded-for (its last entry is used). Only set it if clients cannot reach the orchestrator directly.
+    #[arg(long, env = "ORBITAL_CLIENT_IP_HEADER")]
+    pub client_ip_header: Option<String>,
+    /// Delete ended sessions, their recordings, old grants and audit events after this many days; 0 = keep forever
+    #[arg(long, env = "ORBITAL_RETENTION_DAYS", default_value = "0")]
+    pub retention_days: i64,
     /// OIDC group bound to the built-in admin role at startup
     #[arg(long, env = "ORBITAL_ADMIN_GROUP", default_value = "orbital-admins")]
     pub admin_group: String,
@@ -87,9 +102,10 @@ pub type AppRef = Arc<App>;
 
 impl App {
     /// One audit pipeline: Postgres row + JSON line on stdout + HMAC-signed webhook.
-    pub async fn audit(&self, kind: &str, severity: &str, actor: Option<&str>, data: Value) {
+    /// Returns false when the Postgres row could not be written (the other two sinks are still tried).
+    pub async fn audit(&self, kind: &str, severity: &str, actor: Option<&str>, data: Value) -> bool {
         let at = chrono::Utc::now();
-        if let Err(e) = sqlx::query("INSERT INTO audit_events (at, kind, severity, actor, data) VALUES ($1,$2,$3,$4,$5)")
+        let stored = sqlx::query("INSERT INTO audit_events (at, kind, severity, actor, data) VALUES ($1,$2,$3,$4,$5)")
             .bind(at)
             .bind(kind)
             .bind(severity)
@@ -97,9 +113,8 @@ impl App {
             .bind(&data)
             .execute(&self.db)
             .await
-        {
-            tracing::error!("audit insert failed: {e}");
-        }
+            .inspect_err(|e| tracing::error!("audit insert failed: {e}"))
+            .is_ok();
         let event = json!({"at": at, "kind": kind, "severity": severity, "actor": actor, "data": data, "replica": self.cfg.replica_id});
         println!("{}", json!({"audit": event}));
         if let Some(url) = &self.cfg.webhook_url {
@@ -118,6 +133,7 @@ impl App {
                 }
             });
         }
+        stored
     }
 
     /// Tell every replica something changed (policy, users, grants, nodes) so live sessions get re-checked.
@@ -142,10 +158,14 @@ async fn main() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
     let mut cfg = Config::parse();
     // compose passes unset vars as "": treat empty as absent (an empty break-glass password must never work)
-    for v in [&mut cfg.admin_password, &mut cfg.webhook_url, &mut cfg.oidc_issuer, &mut cfg.oidc_client_secret, &mut cfg.tls_cert, &mut cfg.tls_key, &mut cfg.kek_file, &mut cfg.kek] {
+    for v in [&mut cfg.admin_password, &mut cfg.webhook_url, &mut cfg.oidc_issuer, &mut cfg.oidc_client_secret, &mut cfg.tls_cert, &mut cfg.tls_key, &mut cfg.kek_file, &mut cfg.kek, &mut cfg.client_ip_header] {
         if v.as_deref() == Some("") {
             *v = None;
         }
+    }
+
+    if cfg.webhook_url.is_some() && cfg.webhook_secret.is_empty() {
+        anyhow::bail!("ORBITAL_WEBHOOK_URL is set but ORBITAL_WEBHOOK_SECRET is empty: events would be signed with an empty key");
     }
 
     let db = connect_db(&cfg.database_url).await?;
@@ -156,10 +176,10 @@ async fn main() -> Result<()> {
         .await?;
 
     let kek = keys::Kek::load(cfg.kek_file.as_deref(), cfg.kek.as_deref())?;
-    let keys = keys::Keys::load(&db, kek).await?;
+    let keys = keys::Keys::load(&db, kek, cfg.ca_algorithm).await?;
     std::fs::create_dir_all(format!("{}/recordings", cfg.data_dir))?;
     // public half only: lets admins hand ca.pem to CLIs when the portal cert is self-issued
-    std::fs::write(format!("{}/ca.pem", cfg.data_dir), &keys.ca_pem)?;
+    std::fs::write(format!("{}/ca.pem", cfg.data_dir), keys.public_ca_pem())?;
 
     let oidc = match &cfg.oidc_issuer {
         Some(iss) => Some(auth::Oidc::discover(iss, &cfg).await?),
@@ -182,7 +202,115 @@ async fn main() -> Result<()> {
     tokio::spawn(tunnel::serve(app.clone()));
     tokio::spawn(heartbeat_replica(app.clone()));
     tokio::spawn(ssh::recheck_loop(app.clone()));
-    api::serve(app).await
+    close_orphaned_sessions(&app).await;
+    tokio::spawn(prune_loop(app.clone()));
+    tokio::select! {
+        r = api::serve(app.clone()) => r,
+        _ = shutdown_signal() => {
+            drain(&app).await;
+            Ok(())
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn recording_path(app: &App, session: Uuid) -> String {
+    format!("{}/recordings/{session}.cast", app.cfg.data_dir)
+}
+
+/// On SIGTERM: end every live session with a visible reason and wait (up to 10s) for each to write its
+/// "ended" row and recording hash, so a restart never leaves sessions looking live.
+async fn drain(app: &AppRef) {
+    tracing::info!("shutting down: ending live sessions");
+    let ids: Vec<Uuid> = app.live.lock().await.keys().copied().collect();
+    for id in ids {
+        ssh::kill(app, id, "orchestrator shutting down").await;
+    }
+    for _ in 0..50 {
+        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE replica = $1 AND ended_at IS NULL")
+            .bind(&app.cfg.replica_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap_or(0);
+        if open == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Sessions this replica was relaying when it last died (crash, SIGKILL): close them and keep whatever
+/// was recorded.
+async fn close_orphaned_sessions(app: &App) {
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM sessions WHERE replica = $1 AND ended_at IS NULL")
+        .bind(&app.cfg.replica_id)
+        .fetch_all(&app.db)
+        .await
+        .unwrap_or_default();
+    for id in ids {
+        let path = recording_path(app, id);
+        let rec = std::fs::read(&path).ok().map(|b| (path, orbital_proto::sha256_hex(&b)));
+        let _ = sqlx::query("UPDATE sessions SET ended_at = now(), end_reason = 'orchestrator restarted', recording_path = $2, recording_sha256 = $3 WHERE id = $1")
+            .bind(id)
+            .bind(rec.as_ref().map(|r| &r.0))
+            .bind(rec.as_ref().map(|r| &r.1))
+            .execute(&app.db)
+            .await;
+        app.audit("session.ended", "warn", None, json!({"session": id, "reason": "orchestrator restarted"})).await;
+    }
+}
+
+async fn prune_loop(app: AppRef) {
+    loop {
+        if let Err(e) = prune(&app).await {
+            tracing::warn!("prune failed: {e:#}");
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+/// Hourly housekeeping. Spent login state always goes; audit history only when ORBITAL_RETENTION_DAYS is set.
+async fn prune(app: &App) -> Result<()> {
+    for q in [
+        "DELETE FROM login_codes WHERE expires_at < now()",
+        "DELETE FROM login_requests WHERE created_at < now() - interval '15 minutes'",
+        "DELETE FROM api_tokens WHERE expires_at < now()",
+        "DELETE FROM join_tokens WHERE expires_at < now() - interval '1 day'",
+        // agent certs live 30 days, so a serial revoked longer ago can no longer authenticate anyway
+        "DELETE FROM revoked_certs WHERE revoked_at < now() - interval '31 days'",
+    ] {
+        sqlx::query(q).execute(&app.db).await?;
+    }
+    let days = app.cfg.retention_days;
+    if days <= 0 {
+        return Ok(());
+    }
+    // recordings live on the replica that relayed the session, so each replica prunes its own
+    let sessions: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM sessions WHERE replica = $1 AND ended_at < now() - make_interval(days => $2) RETURNING id",
+    )
+    .bind(&app.cfg.replica_id)
+    .bind(days as i32)
+    .fetch_all(&app.db)
+    .await?;
+    for id in &sessions {
+        let _ = std::fs::remove_file(recording_path(app, *id));
+    }
+    let grants = sqlx::query("DELETE FROM grants WHERE created_at < now() - make_interval(days => $1)").bind(days as i32).execute(&app.db).await?.rows_affected();
+    let events = sqlx::query("DELETE FROM audit_events WHERE at < now() - make_interval(days => $1)").bind(days as i32).execute(&app.db).await?.rows_affected();
+    if !sessions.is_empty() || grants > 0 || events > 0 {
+        app.audit("retention.pruned", "info", None, json!({"days": days, "sessions": sessions.len(), "grants": grants, "audit_events": events})).await;
+    }
+    Ok(())
 }
 
 async fn connect_db(url: &str) -> Result<PgPool> {

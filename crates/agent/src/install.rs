@@ -180,7 +180,7 @@ pub async fn install(a: InstallArgs) -> Result<()> {
     }
 
     // ---- enroll
-    let (key_pem, csr) = new_csr()?;
+    let (key_pem, csr) = new_csr(&trailer.key_alg)?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls = rustls::ClientConfig::builder()
         .dangerous()
@@ -229,6 +229,7 @@ pub async fn install(a: InstallArgs) -> Result<()> {
         grant_key,
         cert_not_after: not_after,
         state_dir: a.state_dir.clone(),
+        key_alg: trailer.key_alg.clone(),
     }
     .save(dir)?;
 

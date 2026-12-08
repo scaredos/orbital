@@ -27,7 +27,7 @@ pub async fn serve(app: AppRef) -> Result<()> {
     let tls = crate::keys::public_tls(&app.keys, &app.cfg.tls_sans, app.cfg.tls_cert.as_deref(), app.cfg.tls_key.as_deref())?;
     let addr: std::net::SocketAddr = app.cfg.listen.parse()?;
     let router = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .route("/v1/auth/login", get(auth::login))
         .route("/v1/auth/callback", get(auth::callback))
         .route("/v1/auth/exchange", post(auth::exchange))
@@ -51,6 +51,7 @@ pub async fn serve(app: AppRef) -> Result<()> {
         .route("/v1/audit", get(list_audit))
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", delete(revoke_device))
+        .route("/v1/users/{username}/{action}", post(set_user_disabled))
         .route("/v1/rbac", get(rbac::get))
         .route("/v1/rbac/roles/{name}", put(rbac::put_role).delete(rbac::delete_role))
         .route("/v1/rbac/bindings", post(rbac::add_binding).delete(rbac::delete_binding))
@@ -59,9 +60,17 @@ pub async fn serve(app: AppRef) -> Result<()> {
         .with_state(app);
     tracing::info!("api listening on https://{addr}");
     axum_server::bind_rustls(addr, axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls)))
-        .serve(router.into_make_service())
+        .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await?;
     Ok(())
+}
+
+/// Healthy only while Postgres answers: without it nothing can be authorized or audited.
+async fn healthz(State(app): State<AppRef>) -> (StatusCode, &'static str) {
+    match sqlx::query("SELECT 1").execute(&app.db).await {
+        Ok(_) => (StatusCode::OK, "ok"),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable"),
+    }
 }
 
 pub async fn load_rules(app: &App) -> Result<Vec<Rule>> {
@@ -71,9 +80,11 @@ pub async fn load_rules(app: &App) -> Result<Vec<Rule>> {
 
 // ---------------------------------------------------------------- nodes
 
-async fn list_nodes(State(app): State<AppRef>, _user: User) -> ApiResult<Json<Value>> {
-    // ponytail: every signed-in user can list nodes; filter by policy if node names are sensitive
-    let rows: Vec<(String, Value, Value, Option<DateTime<Utc>>, Option<String>, DateTime<Utc>, bool, bool)> = sqlx::query_as(
+/// A user sees the nodes they hold `nodes:read` for, plus those some policy rule could let them reach.
+async fn list_nodes(State(app): State<AppRef>, user: User) -> ApiResult<Json<Value>> {
+    let rules = load_rules(&app).await?;
+    type Labels = sqlx::types::Json<BTreeMap<String, String>>;
+    let rows: Vec<(String, Labels, Value, Option<DateTime<Utc>>, Option<String>, DateTime<Utc>, bool, bool)> = sqlx::query_as(
         "SELECT name, labels, services, last_seen, version, cert_expires_at,
                 last_seen > now() - interval '90 seconds',
                 last_seen IS NULL OR last_seen < now() - make_interval(days => $1)
@@ -84,6 +95,7 @@ async fn list_nodes(State(app): State<AppRef>, _user: User) -> ApiResult<Json<Va
     .await?;
     Ok(Json(json!(rows
         .into_iter()
+        .filter(|r| user.has_for("nodes:read", &r.1) || rules.iter().any(|rule| policy::applies(rule, &user.groups, &r.1)))
         .map(|(name, labels, services, last_seen, version, cert_expires, online, stale)| json!({
             "name": name, "labels": labels, "services": services, "last_seen": last_seen, "version": version,
             "cert_expires_at": cert_expires, "online": online, "stale": stale
@@ -148,8 +160,16 @@ async fn download_agent(State(app): State<AppRef>, Path(token): Path<String>, Qu
         a => return Err(err(StatusCode::BAD_REQUEST, format!("unsupported arch {a}"))),
     };
     let path = format!("{}/orbital-agent-{arch}", app.cfg.agent_dir);
-    let bin = tokio::fs::read(&path).await.map_err(|e| err(StatusCode::NOT_FOUND, format!("{path}: {e}")))?;
-    let trailer = AgentTrailer { orch_urls: replica_urls(&app).await, ca_fingerprint: app.keys.ca_fingerprint(), join_token: token };
+    let bin = tokio::fs::read(&path).await.map_err(|e| {
+        tracing::error!("agent binary {path}: {e}");
+        err(StatusCode::NOT_FOUND, format!("this orchestrator has no agent binary for {arch}"))
+    })?;
+    let trailer = AgentTrailer {
+        orch_urls: replica_urls(&app).await,
+        ca_fingerprint: app.keys.ca_fingerprint(),
+        join_token: token,
+        key_alg: app.keys.ca_algorithm().name().into(),
+    };
     let body = append_trailer(strip_trailer(&bin), &serde_json::to_vec(&trailer).map_err(anyhow::Error::from)?);
     Ok((
         [
@@ -167,6 +187,11 @@ async fn remove_node(State(app): State<AppRef>, user: User, Path(name): Path<Str
         sqlx::query_scalar("SELECT labels FROM nodes WHERE name = $1").bind(&name).fetch_optional(&app.db).await?;
     user.require_for("nodes:write", &labels.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such node"))?.0)?;
     let mut tx = app.db.begin().await?;
+    // grants outlive the node (reason, approver; see migration 0004) but can no longer be used
+    sqlx::query("UPDATE grants SET status = 'revoked' WHERE status IN ('pending','approved') AND node_id = (SELECT id FROM nodes WHERE name = $1)")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
     let row: Option<(Uuid, String, Option<String>)> =
         sqlx::query_as("DELETE FROM nodes WHERE name = $1 RETURNING id, cert_serial, prev_serial").bind(&name).fetch_optional(&mut *tx).await?;
     let (id, serial, prev) = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such node"))?;
@@ -204,7 +229,8 @@ async fn put_policy(State(app): State<AppRef>, user: User, Json(rules): Json<Vec
         sqlx::query("INSERT INTO policy_rules (name, body) VALUES ($1, $2)").bind(&r.name).bind(sqlx::types::Json(r)).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    app.audit("policy.updated", "warn", Some(&user.username), json!({"rules": rules.len()})).await;
+    // the full new policy, so the audit trail can reconstruct what changed
+    app.audit("policy.updated", "warn", Some(&user.username), json!({"rules": rules.len(), "policy": rules})).await;
     app.notify_change().await;
     Ok(Json(json!({"rules": rules.len()})))
 }
@@ -317,13 +343,14 @@ async fn my_grants(State(app): State<AppRef>, user: User) -> ApiResult<Json<Vec<
 
 async fn decide_grant(State(app): State<AppRef>, user: User, Path((id, action)): Path<(Uuid, String)>) -> ApiResult<Json<GrantRow>> {
     let g = grant_view(&app, id).await?;
+    // approve, deny and the after-the-fact review of a break-glass grant all need a second person
+    if action != "revoke" && g.user_id == user.id {
+        return Err(err(StatusCode::FORBIDDEN, "you cannot decide or review your own request"));
+    }
     let q = match action.as_str() {
         "approve" | "deny" => {
             user.require_for("approvals:decide", &g.node_labels)?;
             user.require_fresh()?;
-            if g.user_id == user.id {
-                return Err(err(StatusCode::FORBIDDEN, "you cannot decide your own request"));
-            }
             if action == "approve" {
                 "UPDATE grants SET status = 'approved', approver = $2, decided_at = now(), expires_at = now() + make_interval(secs => ttl_secs)
                  WHERE id = $1 AND status = 'pending'"
@@ -425,10 +452,17 @@ async fn kill_session(State(app): State<AppRef>, user: User, Path(id): Path<Uuid
 
 async fn get_recording(State(app): State<AppRef>, user: User, Path(id): Path<Uuid>) -> ApiResult<Response> {
     user.require_for("recordings:view", &session_labels(&app, id).await?)?;
-    let path: Option<String> =
-        sqlx::query_scalar("SELECT recording_path FROM sessions WHERE id = $1").bind(id).fetch_optional(&app.db).await?.flatten();
-    let path = path.ok_or_else(|| err(StatusCode::NOT_FOUND, "no recording"))?;
-    let data = tokio::fs::read(&path).await.map_err(|e| err(StatusCode::NOT_FOUND, format!("{e}")))?;
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT recording_path, recording_sha256 FROM sessions WHERE id = $1").bind(id).fetch_optional(&app.db).await?;
+    let (Some(path), sha) = row.unwrap_or_default() else { return Err(err(StatusCode::NOT_FOUND, "no recording")) };
+    let data = tokio::fs::read(&path).await.map_err(|e| {
+        tracing::error!("recording {path}: {e}");
+        err(StatusCode::NOT_FOUND, "the recording file is missing on this replica")
+    })?;
+    if sha.as_deref() != Some(sha256_hex(&data).as_str()) {
+        app.audit("recording.tampered", "high", Some(&user.username), json!({"session": id})).await;
+        return Err(err(StatusCode::CONFLICT, "recording does not match the hash stored when the session ended"));
+    }
     app.audit("recording.viewed", "info", Some(&user.username), json!({"session": id})).await;
     Ok(([(header::CONTENT_TYPE, "application/x-asciicast")], data).into_response())
 }
@@ -490,6 +524,33 @@ async fn revoke_device(State(app): State<AppRef>, user: User, Path(id): Path<Uui
     app.audit("device.revoked", "warn", Some(&user.username), json!({"device": id})).await;
     app.notify_change().await;
     Ok(Json(json!({"revoked": id})))
+}
+
+// ---------------------------------------------------------------- users
+
+/// Locks a user out now, without waiting for the IdP: tokens are deleted and the recheck kills their
+/// live sessions. `enable` undoes it.
+async fn set_user_disabled(State(app): State<AppRef>, user: User, Path((username, action)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    user.require("rbac:write")?;
+    user.require_fresh()?;
+    let disabled = match action.as_str() {
+        "disable" => true,
+        "enable" => false,
+        _ => return Err(err(StatusCode::NOT_FOUND, "unknown action")),
+    };
+    let id: Option<Uuid> = sqlx::query_scalar("UPDATE users SET disabled = $2, updated_at = now() WHERE username = $1 RETURNING id")
+        .bind(&username)
+        .bind(disabled)
+        .fetch_optional(&app.db)
+        .await?;
+    let id = id.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such user"))?;
+    if disabled {
+        sqlx::query("DELETE FROM api_tokens WHERE user_id = $1").bind(id).execute(&app.db).await?;
+    }
+    let kind = if disabled { "user.disabled" } else { "user.enabled" };
+    app.audit(kind, "warn", Some(&user.username), json!({"user": username})).await;
+    app.notify_change().await;
+    Ok(Json(json!({"user": username, "disabled": disabled})))
 }
 
 // ---------------------------------------------------------------- SSH connect (HTTP upgrade)

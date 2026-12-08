@@ -102,35 +102,34 @@ impl Recorder {
     fn new(path: String) -> Self {
         Recorder { path, file: None, start: Instant::now(), size: (80, 24) }
     }
-    fn begin(&mut self, command: Option<&str>, title: &str) {
+    // Errors are returned, never swallowed: the relay kills a session it cannot record (rec_or_kill).
+    fn begin(&mut self, command: Option<&str>, title: &str) -> std::io::Result<()> {
         if self.file.is_some() {
-            return;
+            return Ok(());
         }
-        match std::fs::File::create(&self.path) {
-            Ok(f) => {
-                let mut f = std::io::BufWriter::new(f);
-                let header = json!({"version": 2, "width": self.size.0, "height": self.size.1,
-                    "timestamp": now(), "title": title, "command": command});
-                let _ = writeln!(f, "{header}");
-                self.start = Instant::now();
-                self.file = Some(f);
-            }
-            Err(e) => tracing::error!("cannot create recording {}: {e}", self.path),
-        }
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&self.path)?);
+        let header = json!({"version": 2, "width": self.size.0, "height": self.size.1,
+            "timestamp": now(), "title": title, "command": command});
+        writeln!(f, "{header}")?;
+        self.start = Instant::now();
+        self.file = Some(f);
+        Ok(())
     }
-    fn event(&mut self, kind: &str, data: &str) {
+    fn event(&mut self, kind: &str, data: &str) -> std::io::Result<()> {
         let t = self.start.elapsed().as_secs_f64();
-        if let Some(f) = &mut self.file {
-            let _ = writeln!(f, "{}", json!([t, kind, data]));
+        match &mut self.file {
+            // ponytail: buffered, so a full disk is noticed up to 8 KB late; flush per event if that matters
+            Some(f) => writeln!(f, "{}", json!([t, kind, data])),
+            None => Ok(()),
         }
     }
-    fn output(&mut self, data: &[u8]) {
+    fn output(&mut self, data: &[u8]) -> std::io::Result<()> {
         // ponytail: lossy per chunk; a multibyte char split across chunks renders as U+FFFD
-        self.event("o", &String::from_utf8_lossy(data));
+        self.event("o", &String::from_utf8_lossy(data))
     }
-    fn resize(&mut self, w: u32, h: u32) {
+    fn resize(&mut self, w: u32, h: u32) -> std::io::Result<()> {
         self.size = (w, h);
-        self.event("r", &format!("{w}x{h}"));
+        self.event("r", &format!("{w}x{h}"))
     }
     fn finish(&mut self) -> Option<(String, String)> {
         let mut f = self.file.take()?;
@@ -225,8 +224,7 @@ impl Mitm {
         }
         *c.upstream.lock().await = Some(Arc::new(up));
 
-        let path = format!("{}/recordings/{}.cast", c.app.cfg.data_dir, c.session_id);
-        *c.rec.lock().unwrap() = Recorder::new(path);
+        *c.rec.lock().unwrap() = Recorder::new(crate::recording_path(&c.app, c.session_id));
         sqlx::query(
             "INSERT INTO sessions (id, grant_id, user_id, node_id, node_name, username, login, protocol, replica, emergency)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$10,$8,$9)",
@@ -254,11 +252,15 @@ impl Mitm {
             },
         );
         let sev = if g.emergency { "high" } else { "info" };
-        c.app
+        let audited = c
+            .app
             .audit("session.started", sev, Some(&c.user.username),
                 json!({"session": c.session_id, "grant": g.id, "node": g.node_name, "login": g.login, "reason": g.reason,
                        "emergency": g.emergency, "web": c.web}))
             .await;
+        if !audited {
+            bail!("audit log unavailable; refusing an unaudited session");
+        }
 
         let (cancel, reason) = (c.cancel.clone(), c.kill_reason.clone());
         tokio::spawn(async move {
@@ -360,9 +362,24 @@ async fn record_file_ops(ctx: &Ctx, audit: &mut SftpAudit) {
     }
 }
 
+/// Recording is mandatory: a session that cannot be recorded is killed. Returns false after killing it.
+async fn rec_or_kill(ctx: &Ctx, f: impl FnOnce(&mut Recorder) -> std::io::Result<()>) -> bool {
+    let res = f(&mut ctx.rec.lock().unwrap());
+    match res {
+        Ok(()) => true,
+        Err(e) => {
+            kill(&ctx.app, ctx.session_id, &format!("recording failed: {e}")).await;
+            false
+        }
+    }
+}
+
 async fn relay(ctx: Arc<Ctx>, up: Arc<client::Handle<Up>>, mut down: Channel<Msg>) -> Result<()> {
     let mut upc = up.channel_open_session().await?;
     let mut sftp: Option<SftpAudit> = None;
+    // One shell/exec/subsystem per channel, like sshd. Without this a client could start a shell and
+    // then ask for "sftp": sshd ignores the second request, but we would stop recording the terminal.
+    let mut started = false;
     let title = format!("{}@{} ({})", ctx.grant.login, ctx.grant.node_name, ctx.user.username);
     let mut viewers = ctx.feed.viewers.subscribe();
     loop {
@@ -393,21 +410,23 @@ async fn relay(ctx: Arc<Ctx>, up: Arc<client::Handle<Up>>, mut down: Channel<Msg
                     upc.request_pty(false, &term, col_width, row_height, pix_width, pix_height, &terminal_modes).await?;
                 }
                 Some(ChannelMsg::RequestShell { .. }) => {
-                    ctx.rec.lock().unwrap().begin(None, &title);
+                    if std::mem::replace(&mut started, true) { continue }
+                    if !rec_or_kill(&ctx, |r| r.begin(None, &title)).await { continue }
                     upc.request_shell(false).await?;
                 }
                 Some(ChannelMsg::Exec { command, .. }) => {
-                    ctx.rec.lock().unwrap().begin(Some(&String::from_utf8_lossy(&command)), &title);
+                    if std::mem::replace(&mut started, true) { continue }
+                    if !rec_or_kill(&ctx, |r| r.begin(Some(&String::from_utf8_lossy(&command)), &title)).await { continue }
                     upc.exec(false, command).await?;
                 }
                 Some(ChannelMsg::RequestSubsystem { name, .. }) => {
-                    if name != "sftp" { continue }
+                    if name != "sftp" || std::mem::replace(&mut started, true) { continue }
                     sftp = Some(SftpAudit::default());
                     upc.request_subsystem(false, name).await?;
                 }
                 Some(ChannelMsg::SetEnv { variable_name, variable_value, .. }) => upc.set_env(false, variable_name, variable_value).await?,
                 Some(ChannelMsg::WindowChange { col_width, row_height, pix_width, pix_height }) => {
-                    ctx.rec.lock().unwrap().resize(col_width, row_height);
+                    if !rec_or_kill(&ctx, |r| r.resize(col_width, row_height)).await { continue }
                     upc.window_change(col_width, row_height, pix_width, pix_height).await?;
                 }
                 Some(ChannelMsg::Signal { signal }) => upc.signal(signal).await?,
@@ -418,12 +437,15 @@ async fn relay(ctx: Arc<Ctx>, up: Arc<client::Handle<Up>>, mut down: Channel<Msg
                 Some(ChannelMsg::Data { data }) => {
                     match &mut sftp {
                         Some(a) => { a.server(&data); record_file_ops(&ctx, a).await; }
-                        None => { ctx.rec.lock().unwrap().output(&data); ctx.feed.push(&data); }
+                        None => {
+                            if !rec_or_kill(&ctx, |r| r.output(&data)).await { continue }
+                            ctx.feed.push(&data);
+                        }
                     }
                     down.data_bytes(data).await?;
                 }
                 Some(ChannelMsg::ExtendedData { data, ext }) => {
-                    ctx.rec.lock().unwrap().output(&data);
+                    if !rec_or_kill(&ctx, |r| r.output(&data)).await { continue }
                     ctx.feed.push(&data);
                     down.extended_data_bytes(ext, data).await?;
                 }
@@ -584,7 +606,7 @@ async fn check_session(app: &AppRef, rules: &[policy::Rule], sid: Uuid, device: 
     if status != "approved" {
         return Ok(Some(format!("grant {status}")));
     }
-    if expires.map_or(true, |e| e < Utc::now()) {
+    if expires.is_none_or(|e| e < Utc::now()) {
         return Ok(Some("grant expired".into()));
     }
     if disabled {
@@ -612,4 +634,16 @@ pub async fn kill(app: &AppRef, sid: Uuid, reason: &str) {
         l.user_id
     };
     app.audit("session.killed", "high", None, json!({"session": sid, "user_id": user, "reason": reason})).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorder_reports_failures() {
+        let mut r = Recorder::new("/no/such/dir/x.cast".into());
+        assert!(r.output(b"before the shell starts").is_ok(), "nothing to record yet");
+        assert!(r.begin(None, "t").is_err(), "an unwritable recording must surface, not be swallowed");
+    }
 }

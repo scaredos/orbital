@@ -37,5 +37,6 @@ chrono = { version = "0.4", features = ["serde"] }
 openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
 aes-gcm = "0.10"
 hmac = "0.12"
-x509-parser = "0.16"
+x509-parser = "0.18"
+aws-lc-rs = "1"
 time = "0.3"

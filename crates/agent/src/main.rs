@@ -49,6 +49,9 @@ pub struct AgentConfig {
     pub grant_key: String,
     pub cert_not_after: u64,
     pub state_dir: PathBuf,
+    /// "ml-dsa-65" or "ecdsa-p256" (empty, from configs written before ML-DSA support)
+    #[serde(default)]
+    pub key_alg: String,
 }
 
 impl AgentConfig {
@@ -94,10 +97,21 @@ fn client_tls(dir: &Path) -> Result<rustls::ClientConfig> {
     Ok(rustls::ClientConfig::builder().with_root_certificates(roots).with_client_auth_cert(certs, key)?)
 }
 
-pub fn new_csr() -> Result<(String, String)> {
-    let key = rcgen::KeyPair::generate()?;
+/// New agent key + CSR. The key algorithm follows the orchestrator's agent CA (from the trailer).
+pub fn new_csr(key_alg: &str) -> Result<(String, String)> {
+    let alg = match key_alg {
+        "ml-dsa-65" => &rcgen::PKCS_ML_DSA_65,
+        "ecdsa-p256" | "" => &rcgen::PKCS_ECDSA_P256_SHA256,
+        other => bail!("unsupported key algorithm {other:?}"),
+    };
+    let key = rcgen::KeyPair::generate_for(alg)?;
     let csr = rcgen::CertificateParams::new(Vec::<String>::new())?.serialize_request(&key)?;
     Ok((key.serialize_pem(), csr.pem()?))
+}
+
+/// Certs live 30 days; ask for a new one in the last 10.
+fn renewal_due(cert_not_after: u64, now: u64) -> bool {
+    cert_not_after < now + 10 * 86400
 }
 
 // ---------------------------------------------------------------- daemon
@@ -150,6 +164,12 @@ fn spawn_dialer(agent: &Arc<Agent>, url: String) {
                 Ok(()) => eprintln!("[{url}] tunnel closed"),
                 Err(e) => eprintln!("[{url}] tunnel error: {e:#}"),
             }
+            // a replica the orchestrators no longer list is gone for good: stop redialing it
+            if !agent.cfg.lock().unwrap().orch_urls.contains(&url) {
+                agent.dialing.lock().unwrap().remove(&url);
+                eprintln!("[{url}] replica retired, no longer dialing");
+                return;
+            }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
@@ -182,16 +202,22 @@ async fn tunnel(agent: &Arc<Agent>, url: &str) -> Result<()> {
 
     // Rotate well before the 30d expiry; the new key only replaces the old one once the cert arrives.
     let mut pending_key = None;
-    if agent.cfg.lock().unwrap().cert_not_after < now() + 10 * 86400 {
-        let (key, csr) = new_csr()?;
-        pending_key = Some(key);
-        write_msg(&mut w, &Control::Renew { csr_pem: csr }).await?;
-    }
-
     let mut hb = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
-            _ = hb.tick() => write_msg(&mut w, &Control::Heartbeat).await?,
+            _ = hb.tick() => {
+                write_msg(&mut w, &Control::Heartbeat).await?;
+                // checked on every tick, not only at connect: a tunnel can stay up longer than the cert lives
+                let (expiry, key_alg) = {
+                    let c = agent.cfg.lock().unwrap();
+                    (c.cert_not_after, c.key_alg.clone())
+                };
+                if pending_key.is_none() && renewal_due(expiry, now()) {
+                    let (key, csr) = new_csr(&key_alg)?;
+                    pending_key = Some(key);
+                    write_msg(&mut w, &Control::Renew { csr_pem: csr }).await?;
+                }
+            }
             s = inbound.recv() => {
                 let s = s.context("connection closed")?;
                 let agent = agent.clone();
@@ -206,14 +232,16 @@ async fn tunnel(agent: &Arc<Agent>, url: &str) -> Result<()> {
                 });
             }
             m = rx.recv() => match m.context("control stream closed")?? {
-                Control::Replicas { urls } => {
-                    let mut c = agent.cfg.lock().unwrap().clone();
-                    let mut changed = false;
-                    for u in urls {
-                        if !c.orch_urls.contains(&u) { c.orch_urls.push(u.clone()); changed = true; }
-                        spawn_dialer(agent, u);
+                // The list is authoritative: replicas missing from it stop being dialed (see spawn_dialer).
+                Control::Replicas { urls } if !urls.is_empty() => {
+                    for u in &urls {
+                        spawn_dialer(agent, u.clone());
                     }
-                    if changed { c.save(&agent.dir).ok(); *agent.cfg.lock().unwrap() = c; }
+                    let mut c = agent.cfg.lock().unwrap();
+                    if c.orch_urls != urls {
+                        c.orch_urls = urls;
+                        c.save(&agent.dir).ok();
+                    }
                 }
                 Control::Renewed { cert_pem, not_after } => {
                     let Some(key) = pending_key.take() else { continue };
@@ -285,6 +313,22 @@ mod tests {
 
     fn claims(node: &str, svc: &str) -> GrantClaims {
         GrantClaims { grant_id: "g1".into(), node_id: node.into(), service: svc.into(), user: "alice".into(), exp: now() + 60 }
+    }
+
+    #[test]
+    fn csr_per_key_algorithm() {
+        for alg in ["ml-dsa-65", "ecdsa-p256", ""] {
+            let (key, csr) = new_csr(alg).unwrap();
+            assert!(key.contains("PRIVATE KEY") && csr.contains("CERTIFICATE REQUEST"), "{alg}");
+        }
+        assert!(new_csr("rsa-1024").is_err());
+    }
+
+    #[test]
+    fn renewal_window() {
+        assert!(!renewal_due(30 * 86400, 0), "fresh 30d cert");
+        assert!(renewal_due(30 * 86400, 21 * 86400), "9 days left");
+        assert!(renewal_due(0, 86400), "already expired");
     }
 
     #[test]

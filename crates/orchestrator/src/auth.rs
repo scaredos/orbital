@@ -4,14 +4,14 @@
 use crate::{keys::mint_ssh_cert, App, AppRef, Config};
 use anyhow::{anyhow, Context, Result};
 use axum::{
-    extract::{FromRequestParts, Query, State},
+    extract::{ConnectInfo, FromRequestParts, Query, State},
     http::{request::Parts, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Redirect, Response},
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr};
 use openidconnect::{
     core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet,
@@ -35,8 +35,9 @@ impl IntoResponse for ApiError {
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        // the detail (SQL text, file paths) stays in the log
         tracing::error!("{e:#}");
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error (details are in the orchestrator log)".into())
     }
 }
 impl From<sqlx::Error> for ApiError {
@@ -57,6 +58,7 @@ pub struct Oidc {
     client: Client,
     http: reqwest::Client,
     groups_claim: String,
+    scopes: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -71,7 +73,10 @@ pub struct Identity {
 
 impl Oidc {
     pub async fn discover(issuer: &str, cfg: &Config) -> Result<Self> {
-        let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10)) // refresh_user holds a row lock across IdP calls
+            .build()?;
         let mut last = None;
         for _ in 0..60 {
             match CoreProviderMetadata::discover_async(IssuerUrl::new(issuer.into())?, &http).await {
@@ -82,7 +87,7 @@ impl Oidc {
                         cfg.oidc_client_secret.clone().map(ClientSecret::new),
                     )
                     .set_redirect_uri(RedirectUrl::new(format!("{}/v1/auth/callback", cfg.public_url))?);
-                    return Ok(Oidc { client, http, groups_claim: cfg.oidc_groups_claim.clone() });
+                    return Ok(Oidc { client, http, groups_claim: cfg.oidc_groups_claim.clone(), scopes: cfg.oidc_scopes.clone() });
                 }
                 Err(e) => {
                     tracing::info!("waiting for OIDC issuer {issuer}: {e}");
@@ -124,8 +129,7 @@ impl Oidc {
         let mut req = self
             .client
             .authorize_url(CoreAuthenticationFlow::AuthorizationCode, CsrfToken::new_random, Nonce::new_random)
-            .add_scope(Scope::new("email".into()))
-            .add_scope(Scope::new("profile".into()))
+            .add_scopes(self.scopes.iter().filter(|s| !s.is_empty()).map(|s| Scope::new(s.clone())))
             .set_pkce_challenge(challenge);
         if step_up {
             req = req.set_max_age(std::time::Duration::from_secs(STEP_UP_SECS as u64));
@@ -167,31 +171,37 @@ impl Oidc {
 /// Re-reads a user's groups from the IdP. Ok(false) = IdP session is gone (groups cleared).
 pub async fn refresh_user(app: &App, user_id: Uuid) -> Result<bool> {
     let Some(oidc) = &app.oidc else { return Ok(true) };
-    let sealed: Option<Vec<u8>> = sqlx::query_scalar("SELECT refresh_token FROM users WHERE id = $1")
+    // Row lock: with a rotating refresh token, two concurrent refreshes (two replicas, or a recheck racing a
+    // grant request) would make the loser look like "IdP session ended". The second one now waits and reads
+    // the rotated token. NO KEY UPDATE so inserts referencing the user (grants, tokens) aren't blocked.
+    let mut tx = app.db.begin().await?;
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar("SELECT refresh_token FROM users WHERE id = $1 FOR NO KEY UPDATE")
         .bind(user_id)
-        .fetch_optional(&app.db)
+        .fetch_optional(&mut *tx)
         .await?
         .flatten();
     let Some(sealed) = sealed else { return Ok(true) }; // local admin / no refresh token
     let rt = String::from_utf8(app.keys.kek.open(&sealed)?)?;
-    match oidc.refresh(&rt).await? {
+    let alive = match oidc.refresh(&rt).await? {
         Some(id) => {
             sqlx::query("UPDATE users SET groups = $2, refresh_token = $3, updated_at = now() WHERE id = $1")
                 .bind(user_id)
                 .bind(&id.groups)
                 .bind(id.refresh_token.map(|r| app.keys.kek.seal(r.as_bytes())))
-                .execute(&app.db)
+                .execute(&mut *tx)
                 .await?;
-            Ok(true)
+            true
         }
         None => {
             sqlx::query("UPDATE users SET groups = '{}', refresh_token = NULL, updated_at = now() WHERE id = $1")
                 .bind(user_id)
-                .execute(&app.db)
+                .execute(&mut *tx)
                 .await?;
-            Ok(false)
+            false
         }
-    }
+    };
+    tx.commit().await?;
+    Ok(alive)
 }
 
 // ---------------------------------------------------------------- tokens + extractor
@@ -201,13 +211,14 @@ pub fn random_token(prefix: &str) -> String {
     format!("{prefix}{}", hex::encode(b))
 }
 
-async fn issue_token(app: &App, user_id: Uuid, device_id: Option<Uuid>, ttl_secs: i64) -> Result<String> {
+async fn issue_token(app: &App, user_id: Uuid, device_id: Option<Uuid>, ttl_secs: i64, auth_time: Option<DateTime<Utc>>) -> Result<String> {
     let t = random_token("orb_");
-    sqlx::query("INSERT INTO api_tokens (token_hash, user_id, device_id, expires_at) VALUES ($1,$2,$3, now() + make_interval(secs => $4))")
+    sqlx::query("INSERT INTO api_tokens (token_hash, user_id, device_id, expires_at, auth_time) VALUES ($1,$2,$3, now() + make_interval(secs => $4), $5)")
         .bind(sha256_hex(t.as_bytes()))
         .bind(user_id)
         .bind(device_id)
         .bind(ttl_secs as f64)
+        .bind(auth_time)
         .execute(&app.db)
         .await?;
     Ok(t)
@@ -242,6 +253,8 @@ fn session_cookie(token: &str, max_age: i64) -> String {
 pub const SESSION_COOKIE: &str = "orbital_session";
 const WEB_MAX_SECS: i64 = 8 * 3600;
 const WEB_IDLE_SECS: i64 = 30 * 60;
+const BREAKGLASS_MAX_FAILURES: i64 = 5;
+const BREAKGLASS_WINDOW_SECS: i64 = 15 * 60;
 pub const STEP_UP_SECS: i64 = 300;
 
 /// Every permission a role can carry. Node-related ones can be scoped to a team (nodes labelled team=<team>).
@@ -309,10 +322,10 @@ impl User {
         }
         Ok((hits.iter().any(|p| p.team.is_none()), hits.iter().filter_map(|p| p.team.clone()).collect()))
     }
-    /// Step-up for sensitive portal actions: the IdP must have authenticated the user in the last 5 minutes.
-    /// CLI tokens are device-bound and skip this.
+    /// Step-up for sensitive actions: the IdP must have authenticated the user in the last 5 minutes.
+    /// Applies to portal sessions and CLI tokens alike (the CLI re-runs its login with step_up on this error).
     pub fn require_fresh(&self) -> ApiResult<()> {
-        if self.csrf.is_none() || fresh(self.auth_time, Utc::now()) {
+        if fresh(self.auth_time, Utc::now()) {
             Ok(())
         } else {
             Err(err(StatusCode::UNAUTHORIZED, "step_up_required"))
@@ -360,13 +373,15 @@ impl FromRequestParts<AppRef> for User {
             .map(str::to_string);
         if let Some(token) = bearer {
             // CLI tokens only: a portal cookie value is never accepted as a bearer token
-            let row: Option<(Uuid, Option<Uuid>)> =
-                sqlx::query_as("SELECT user_id, device_id FROM api_tokens WHERE token_hash = $1 AND expires_at > now() AND csrf IS NULL")
+            let row: Option<(Uuid, Option<Uuid>, Option<DateTime<Utc>>)> =
+                sqlx::query_as("SELECT user_id, device_id, auth_time FROM api_tokens WHERE token_hash = $1 AND expires_at > now() AND csrf IS NULL")
                     .bind(sha256_hex(token.as_bytes()))
                     .fetch_optional(&app.db)
                     .await?;
-            let (uid, did) = row.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "session expired, run `orbital login`"))?;
-            return load_user(app, uid, did).await?.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user disabled"));
+            let (uid, did, auth_time) = row.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "session expired, run `orbital login`"))?;
+            let mut user = load_user(app, uid, did).await?.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user disabled"))?;
+            user.auth_time = auth_time;
+            return Ok(user);
         }
         let token = cookie(&parts.headers, SESSION_COOKIE).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "login required"))?;
         let row: Option<(Uuid, String, Option<DateTime<Utc>>)> = sqlx::query_as(
@@ -451,7 +466,20 @@ pub async fn callback(State(app): State<AppRef>, Query(q): Query<CallbackQuery>)
     let id = oidc
         .exchange(q.code.ok_or_else(|| err(StatusCode::BAD_REQUEST, "missing code"))?, pkce, nonce)
         .await
-        .map_err(|e| err(StatusCode::UNAUTHORIZED, format!("{e:#}")))?;
+        .map_err(|e| {
+            tracing::warn!("OIDC code exchange failed: {e:#}");
+            err(StatusCode::UNAUTHORIZED, "sign-in failed (details are in the orchestrator log)")
+        })?;
+    if id.refresh_token.is_none() {
+        tracing::warn!(
+            "the IdP issued no refresh token for {}: group changes won't end their sessions until they sign in again (check ORBITAL_OIDC_SCOPES)",
+            id.username
+        );
+    }
+    // Usernames come from an IdP claim users may be able to edit; "admin" is the local break-glass account.
+    if id.username == "admin" {
+        return Err(err(StatusCode::FORBIDDEN, "the username \"admin\" is reserved for the local break-glass account"));
+    }
     let user_id: Uuid = sqlx::query_scalar(
         "INSERT INTO users (id, sub, username, email, groups, refresh_token) VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (sub) DO UPDATE SET username = $3, email = $4, groups = $5, refresh_token = $6, updated_at = now()
@@ -464,15 +492,22 @@ pub async fn callback(State(app): State<AppRef>, Query(q): Query<CallbackQuery>)
     .bind(&id.groups)
     .bind(id.refresh_token.as_ref().map(|r| app.keys.kek.seal(r.as_bytes())))
     .fetch_one(&app.db)
-    .await?;
+    .await
+    .map_err(|e| match e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => {
+            err(StatusCode::CONFLICT, format!("the username {:?} already belongs to another identity", id.username))
+        }
+        e => e.into(),
+    })?;
     app.audit("user.login", "info", Some(&id.username), json!({"groups": id.groups, "cli": cli_port.is_some()})).await;
     app.notify_change().await;
 
     if let Some(port) = cli_port {
         let code = random_token("");
-        sqlx::query("INSERT INTO login_codes (code_hash, user_id, expires_at) VALUES ($1,$2, now() + interval '5 minutes')")
+        sqlx::query("INSERT INTO login_codes (code_hash, user_id, expires_at, auth_time) VALUES ($1,$2, now() + interval '5 minutes', $3)")
             .bind(sha256_hex(code.as_bytes()))
             .bind(user_id)
+            .bind(id.auth_time)
             .execute(&app.db)
             .await?;
         let st = cli_state.unwrap_or_default();
@@ -491,20 +526,47 @@ pub async fn logout(State(app): State<AppRef>, _user: User, headers: HeaderMap) 
 }
 
 /// Local break-glass admin: checks the password and returns the admin user (created on first use).
-async fn breakglass_user(app: &App, pw: &str) -> ApiResult<Uuid> {
+/// The TCP peer, or with ORBITAL_CLIENT_IP_HEADER the last address in that header: the one the nearest
+/// proxy appended, which a client cannot forge.
+fn client_ip(header: Option<&str>, headers: &HeaderMap, peer: SocketAddr) -> std::net::IpAddr {
+    header
+        .and_then(|h| headers.get_all(h).iter().next_back())
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|ip| ip.trim().parse().ok())
+        .unwrap_or(peer.ip())
+}
+
+async fn breakglass_user(app: &App, pw: &str, ip: std::net::IpAddr) -> ApiResult<Uuid> {
     let want = app.cfg.admin_password.as_deref().ok_or_else(|| err(StatusCode::FORBIDDEN, "break-glass admin disabled"))?;
+    // throttled per client address (see client_ip: behind a proxy, set ORBITAL_CLIENT_IP_HEADER)
+    let ip = ip.to_string();
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+         WHERE kind = 'auth.breakglass_failed' AND data->>'ip' = $1 AND at > now() - make_interval(secs => $2)",
+    )
+    .bind(&ip)
+    .bind(BREAKGLASS_WINDOW_SECS as f64)
+    .fetch_one(&app.db)
+    .await?;
+    if recent >= BREAKGLASS_MAX_FAILURES {
+        return Err(err(StatusCode::TOO_MANY_REQUESTS, "too many failed break-glass attempts, try again later"));
+    }
     if !ct_eq(pw, want) {
-        app.audit("auth.breakglass_failed", "high", Some("admin"), json!({})).await;
+        app.audit("auth.breakglass_failed", "high", Some("admin"), json!({"ip": ip})).await;
         return Err(err(StatusCode::UNAUTHORIZED, "bad password"));
     }
-    app.audit("auth.breakglass", "high", Some("admin"), json!({})).await;
-    Ok(sqlx::query_scalar(
+    app.audit("auth.breakglass", "high", Some("admin"), json!({"ip": ip})).await;
+    // `sub IS NULL`: never hand the local-admin group to an SSO identity that happens to be called admin
+    let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO users (id, username, groups) VALUES ($1, 'admin', '{orbital-local-admin}')
-         ON CONFLICT (username) DO UPDATE SET groups = '{orbital-local-admin}', disabled = false RETURNING id",
+         ON CONFLICT (username) DO UPDATE SET groups = '{orbital-local-admin}', disabled = false WHERE users.sub IS NULL
+         RETURNING id",
     )
     .bind(Uuid::new_v4())
-    .fetch_one(&app.db)
-    .await?)
+    .fetch_optional(&app.db)
+    .await?;
+    id.ok_or_else(|| err(StatusCode::CONFLICT, "an SSO user is already named \"admin\"; rename or remove it to use break-glass"))
 }
 
 #[derive(Deserialize)]
@@ -513,8 +575,8 @@ pub struct PasswordBody {
 }
 
 /// Portal sign-in for the break-glass admin (when the IdP is down). The password check is the authentication.
-pub async fn password_login(State(app): State<AppRef>, Json(b): Json<PasswordBody>) -> ApiResult<Response> {
-    let uid = breakglass_user(&app, &b.password).await?;
+pub async fn password_login(State(app): State<AppRef>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(b): Json<PasswordBody>) -> ApiResult<Response> {
+    let uid = breakglass_user(&app, &b.password, client_ip(app.cfg.client_ip_header.as_deref(), &headers, peer)).await?;
     let token = issue_web_session(&app, uid, Some(Utc::now())).await?;
     Ok(([("set-cookie", session_cookie(&token, WEB_MAX_SECS))], Json(json!({"ok": true}))).into_response())
 }
@@ -539,14 +601,14 @@ pub struct LoginResult {
 const LOGIN_TTL: u64 = 8 * 3600;
 
 /// CLI login completion: one-time code (OIDC) or break-glass password -> device-bound token + SSH cert.
-pub async fn exchange(State(app): State<AppRef>, Json(b): Json<ExchangeBody>) -> ApiResult<Json<LoginResult>> {
-    let user_id: Uuid = match (b.code, b.password) {
-        (Some(code), _) => sqlx::query_scalar("DELETE FROM login_codes WHERE code_hash = $1 AND expires_at > now() RETURNING user_id")
+pub async fn exchange(State(app): State<AppRef>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(b): Json<ExchangeBody>) -> ApiResult<Json<LoginResult>> {
+    let (user_id, auth_time): (Uuid, Option<DateTime<Utc>>) = match (b.code, b.password) {
+        (Some(code), _) => sqlx::query_as("DELETE FROM login_codes WHERE code_hash = $1 AND expires_at > now() RETURNING user_id, auth_time")
             .bind(sha256_hex(code.as_bytes()))
             .fetch_optional(&app.db)
             .await?
             .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "invalid or expired login code"))?,
-        (None, Some(pw)) => breakglass_user(&app, &pw).await?,
+        (None, Some(pw)) => (breakglass_user(&app, &pw, client_ip(app.cfg.client_ip_header.as_deref(), &headers, peer)).await?, Some(Utc::now())),
         _ => return Err(err(StatusCode::BAD_REQUEST, "code or password required")),
     };
     let user = load_user(&app, user_id, None).await?.ok_or_else(|| err(StatusCode::UNAUTHORIZED, "user disabled"))?;
@@ -568,7 +630,7 @@ pub async fn exchange(State(app): State<AppRef>, Json(b): Json<ExchangeBody>) ->
     if revoked {
         return Err(err(StatusCode::FORBIDDEN, "this device was revoked; generate a new device key"));
     }
-    let token = issue_token(&app, user_id, Some(device_id), LOGIN_TTL as i64).await?;
+    let token = issue_token(&app, user_id, Some(device_id), LOGIN_TTL as i64, auth_time).await?;
     let cert = mint_ssh_cert(&app.keys.ssh_user_ca, &key, &format!("{user_id}/{device_id}"), &user.username, LOGIN_TTL)?;
     app.audit("device.login", "info", Some(&user.username), json!({"device": device_id, "fingerprint": fp, "name": b.device_name})).await;
     Ok(Json(LoginResult {
@@ -627,7 +689,19 @@ mod tests {
         let mut u = user(&[]);
         assert!(u.require_fresh().is_err(), "portal session without auth_time is not fresh");
         u.csrf = None;
-        assert!(u.require_fresh().is_ok(), "CLI tokens skip step-up");
+        assert!(u.require_fresh().is_err(), "CLI tokens get no exemption");
+        u.auth_time = Some(now);
+        assert!(u.require_fresh().is_ok());
+    }
+
+    #[test]
+    fn client_ip_from_proxy_header() {
+        let peer: SocketAddr = "10.0.0.1:1234".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "6.6.6.6, 203.0.113.9".parse().unwrap());
+        assert_eq!(client_ip(None, &h, peer), peer.ip(), "header ignored unless configured");
+        assert_eq!(client_ip(Some("x-forwarded-for"), &h, peer).to_string(), "203.0.113.9", "last hop wins over a client-supplied entry");
+        assert_eq!(client_ip(Some("x-real-ip"), &h, peer), peer.ip(), "missing header falls back to the peer");
     }
 
     #[test]

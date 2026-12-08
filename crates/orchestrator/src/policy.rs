@@ -60,15 +60,21 @@ pub fn login_allowed(rule: &Rule, username: &str, login: &str) -> bool {
     })
 }
 
-pub fn matches(rule: &Rule, r: &Request) -> bool {
-    let group_ok = rule.groups.iter().any(|g| g == "*" || r.groups.contains(g));
-    let labels_ok = rule.node_labels.iter().all(|(k, v)| match r.node_labels.get(k) {
+/// Group and node labels match: this rule could grant the user something on the node (used to decide
+/// which nodes a user may see).
+pub fn applies(rule: &Rule, groups: &[String], node_labels: &BTreeMap<String, String>) -> bool {
+    let group_ok = rule.groups.iter().any(|g| g == "*" || groups.contains(g));
+    let labels_ok = rule.node_labels.iter().all(|(k, v)| match node_labels.get(k) {
         Some(have) => v == "*" || v == have,
         None => false,
     });
+    group_ok && labels_ok
+}
+
+pub fn matches(rule: &Rule, r: &Request) -> bool {
     let svc_ok = rule.services.iter().any(|s| s == "*" || s == r.service);
     let login_ok = r.service != "ssh" || login_allowed(rule, r.username, r.login);
-    group_ok && labels_ok && svc_ok && login_ok
+    applies(rule, r.groups, r.node_labels) && svc_ok && login_ok
 }
 
 pub fn evaluate(rules: &[Rule], r: &Request) -> Decision {
@@ -140,6 +146,10 @@ mod tests {
         assert!(matches!(evaluate(&rules, &req("root", &devs_root, &dev, "root")), Decision::Deny(_)));
         let ops = vec!["ops".to_string()];
         assert!(matches!(evaluate(&rules, &req("carol", &ops, &prod, "root")), Decision::Allow { .. }));
+        // node visibility: group + labels only
+        assert!(rules.iter().any(|r| applies(r, &devs, &dev)));
+        assert!(!rules.iter().any(|r| applies(r, &devs, &prod)));
+        assert!(!rules.iter().any(|r| applies(r, &none, &dev)));
         // wildcard label requires presence
         assert!(matches!(evaluate(&rules, &req("carol", &ops, &BTreeMap::new(), "root")), Decision::Deny(_)));
     }
