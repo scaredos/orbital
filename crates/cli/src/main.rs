@@ -98,6 +98,21 @@ enum NodeCmd {
     /// Mint a join token and print the install one-liner
     Add,
     Rm { name: String },
+    /// Roll the orchestrator's bundled agent release out to one node, or to every node matching --label
+    Update {
+        name: Option<String>,
+        /// k=v; repeat to require several labels (no name and no label = every node you manage)
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// also reinstall nodes already on that version
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show recent rollouts, or cancel one
+    Rollouts {
+        #[arg(long)]
+        cancel: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------- local state
@@ -529,6 +544,15 @@ async fn run(cli: Cli) -> Result<i32> {
             println!("{}", v["command"].as_str().unwrap_or_default());
         }
         Cmd::Node { cmd: NodeCmd::Rm { name } } => print(&api_relogin(M::DELETE, &format!("/v1/nodes/{name}"), None).await?),
+        Cmd::Node { cmd: NodeCmd::Update { name, labels, force } } => {
+            let labels = labels
+                .iter()
+                .map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), Value::from(v))).ok_or_else(|| anyhow!("--label wants k=v, got {l:?}")))
+                .collect::<Result<serde_json::Map<_, _>>>()?;
+            print(&api_relogin(M::POST, "/v1/rollouts", Some(serde_json::json!({"node": name, "labels": labels, "force": force}))).await?)
+        }
+        Cmd::Node { cmd: NodeCmd::Rollouts { cancel: Some(id) } } => print(&api_relogin(M::POST, &format!("/v1/rollouts/{id}/cancel"), None).await?),
+        Cmd::Node { cmd: NodeCmd::Rollouts { cancel: None } } => print(&api_relogin(M::GET, "/v1/rollouts", None).await?),
         Cmd::Approvals => print(&api_relogin(M::GET, "/v1/approvals", None).await?),
         Cmd::Approve { id } => print(&api_relogin(M::POST, &format!("/v1/grants/{id}/approve"), None).await?),
         Cmd::Deny { id } => print(&api_relogin(M::POST, &format!("/v1/grants/{id}/deny"), None).await?),

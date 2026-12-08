@@ -165,6 +165,17 @@ rss=$($DC exec -T host ps -o rss= -C orbital-agent | head -1 | tr -d ' ')
 [ "$rss" -lt 20480 ] || fail "agent RSS ${rss}KB"
 pass "agent binary ${size}B (<10MB), RSS ${rss}KB (<20MB)"
 
+echo "== remote agent update"
+as alice orbital ls | grep -q '^test ' || fail "node test missing"
+as alice sh /e2e/kc-login.sh alice alice-dev-pw >/dev/null || fail "alice re-login (step-up)"
+as alice orbital node update test --force >/dev/null || fail "start rollout"
+updated() { as alice orbital node rollouts | grep -q '"status": "succeeded"'; }
+retry 60 updated || { as alice orbital node rollouts; fail "update did not succeed"; }
+$DC exec -T host test -x /opt/orbital/orbital-agent.prev || fail "previous binary not kept for rollback"
+$DC exec -T host test ! -e /var/lib/orbital/update-pending || fail "update was never confirmed"
+as alice orbital audit --kind node.updated --limit 1 | grep -q '"node": "test"' || fail "no node.updated audit event"
+pass "signed release fetched, agent re-exec'd and reconnected (rollout succeeded)"
+
 echo "== HA: stop replica 1, ssh through replica 2"
 $DC stop orchestrator >/dev/null
 out=$(as alice env ORBITAL_URL=https://orchestrator2:8443 orbital ssh test --reason "ha" -- whoami) || fail "ssh via orchestrator2"

@@ -20,7 +20,7 @@ info:
     `{"error": "step_up_required"}`; sign in again through `/v1/auth/login?step_up=true` and retry.
 
     **Permissions.** `nodes:read nodes:write policy:read policy:write audit:read recordings:view
-    sessions:kill approvals:decide devices:write rbac:write`. A permission is held globally or for one
+    sessions:kill approvals:decide devices:write rbac:write nodes:update`. A permission is held globally or for one
     team (nodes labelled `team=<team>`); `policy:write`, `devices:write` and `rbac:write` are global only.
 
     **Errors.** Every error is `{"error": "<message>"}` with a 4xx/5xx status. Any authenticated
@@ -37,6 +37,7 @@ security:
 tags:
   - name: auth
   - name: nodes
+  - name: updates
   - name: policy
   - name: grants
   - name: sessions
@@ -217,6 +218,73 @@ paths:
           content: { application/json: { schema: { type: object, properties: { removed: { type: string } } } } }
         "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for this node }
         "404": { $ref: "#/components/responses/Error", description: No such node }
+
+  /v1/rollouts:
+    get:
+      tags: [updates]
+      summary: Bundled agent release and recent rollouts
+      description: |
+        Needs `nodes:read`. Lists the last 50 rollouts; a team-scoped caller sees only rows for its
+        team's nodes, and rollouts with none of those are left out.
+      responses:
+        "200":
+          description: Releases, auto-update settings and rollouts, newest first
+          content: { application/json: { schema: { $ref: "#/components/schemas/Rollouts" } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:read` }
+    post:
+      tags: [updates]
+      summary: Start a rollout of the bundled agent release
+      description: |
+        Needs `nodes:update` on every matched node and a fresh sign-in. Matches one node by name, or
+        every node carrying all of `labels` (every node when both are empty), skipping nodes already in
+        a running rollout. Offline nodes, nodes with no bundled release for their architecture, nodes
+        on a newer version and (unless `force`) nodes already on the release are left out. The rest are
+        updated in waves: one node, then the next 10% (at least one), then the rest. A wave starts once
+        the previous one has succeeded; the first failure halts the rollout. A node fails when its agent
+        refuses the release, or does not reconnect on the new version within 180 seconds.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                node: { type: [string, "null"] }
+                labels: { $ref: "#/components/schemas/Labels" }
+                force: { type: boolean, default: false, description: Also reinstall nodes already on the release }
+      responses:
+        "200":
+          description: Rollout started
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, nodes, left_out]
+                properties:
+                  id: { type: string, format: uuid }
+                  nodes: { type: integer }
+                  left_out:
+                    type: array
+                    items: { type: object, properties: { node: { type: string }, reason: { type: string } } }
+        "401": { $ref: "#/components/responses/Error", description: "`step_up_required`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:update` for a matched node }
+        "404": { $ref: "#/components/responses/Error", description: No such node, or it already has an update in progress }
+        "409": { $ref: "#/components/responses/Error", description: Every matched node was left out }
+
+  /v1/rollouts/{id}/cancel:
+    post:
+      tags: [updates]
+      summary: Cancel a running rollout
+      description: Needs `nodes:update` on every node in it. Updates already sent run to completion; queued ones are skipped.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "200":
+          description: Cancelled
+          content: { application/json: { schema: { type: object, properties: { cancelled: { type: string, format: uuid } } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:update` for a node in the rollout }
+        "404": { $ref: "#/components/responses/Error", description: No such rollout }
+        "409": { $ref: "#/components/responses/Error", description: The rollout is not running }
 
   /dl/{token}:
     get:
@@ -621,7 +689,7 @@ components:
 
     Permission:
       type: string
-      enum: [nodes:read, nodes:write, policy:read, policy:write, audit:read, recordings:view, sessions:kill, approvals:decide, devices:write, rbac:write]
+      enum: [nodes:read, nodes:write, policy:read, policy:write, audit:read, recordings:view, sessions:kill, approvals:decide, devices:write, rbac:write, nodes:update]
 
     LoginResult:
       type: object
@@ -669,6 +737,51 @@ components:
         cert_expires_at: { type: string, format: date-time }
         online: { type: boolean, description: Heartbeat within the last 90 seconds }
         stale: { type: boolean, description: Not seen for ORBITAL_STALE_DAYS }
+        arch: { type: [string, "null"], description: "x86_64 or aarch64, as the agent reports it; null for agents too old to report it" }
+        update_available: { type: boolean, description: The node runs an older version than the release bundled for its architecture }
+
+    Rollouts:
+      type: object
+      required: [releases, auto_update, rollouts]
+      properties:
+        releases:
+          type: object
+          description: Architecture to the version of the signed agent release bundled with this orchestrator
+          additionalProperties: { type: string }
+          examples: [{ x86_64: 0.1.0 }]
+        auto_update:
+          description: Null unless ORBITAL_AUTO_UPDATE_LABELS is set
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                labels: { $ref: "#/components/schemas/Labels" }
+                hours_utc: { type: string, examples: ["2-4"] }
+        rollouts:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              selector: { type: object, description: "`{node}` or `{labels}`" }
+              status: { type: string, enum: [running, succeeded, failed, cancelled] }
+              auto: { type: boolean, description: Started by auto-update }
+              created_by: { type: string }
+              created_at: { type: string, format: date-time }
+              finished_at: { type: [string, "null"], format: date-time }
+              nodes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    node: { type: string }
+                    wave: { type: integer, description: "0 = first node, 1 = next 10%, 2 = the rest" }
+                    from_version: { type: [string, "null"] }
+                    to_version: { type: string }
+                    status: { type: string, enum: [queued, sent, succeeded, failed, skipped] }
+                    sent_at: { type: [string, "null"], format: date-time }
+                    finished_at: { type: [string, "null"], format: date-time }
+                    error: { type: [string, "null"] }
 
     JoinToken:
       type: object

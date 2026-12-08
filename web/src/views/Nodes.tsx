@@ -20,6 +20,10 @@ export function Nodes() {
   const pending = approvals?.filter(a => a.status === 'pending') ?? [];
   const online = list.filter(n => n.online).length;
 
+  const update = async (name: string) => {
+    if (!confirm(`Update the agent on ${name}? It restarts on the new version and rolls back if it cannot reconnect.`)) return;
+    try { await api('/v1/rollouts', 'POST', { node: name }); location.hash = 'updates'; } catch (e) { alert((e as Error).message); }
+  };
   const remove = async (name: string) => {
     if (!confirm(`Remove ${name}? Its agent certificate is revoked and live sessions end.`)) return;
     try { await api(`/v1/nodes/${encodeURIComponent(name)}`, 'DELETE'); reload(); } catch (e) { alert((e as Error).message); }
@@ -60,11 +64,12 @@ export function Nodes() {
                   </td>
                   <td><Labels labels={n.labels} /></td>
                   <td><div className="row">{Object.entries(n.services).map(([s, p]) => <span key={s} className={`chip ${n.online ? 'acc' : ''}`}>{s} :{p}</span>)}</div></td>
-                  <td className="small">{n.version ?? '—'}{n.stale && <> · <span className="chip bad">stale</span></>}</td>
+                  <td className="small">{n.version ?? '—'}{n.update_available && <> · <span className="chip warn">update available</span></>}{n.stale && <> · <span className="chip bad">stale</span></>}</td>
                   <td className="small" style={{ color: n.online ? undefined : 'var(--bad)' }}>{ago(n.last_seen)}</td>
                   <td>
                     <div className="row" style={{ flexWrap: 'nowrap' }}>
                       {n.online ? <a className="btn sm" href={`#request/${encodeURIComponent(n.name)}`}>Connect</a> : <button className="btn sm" disabled>Offline</button>}
+                      {can(me, 'nodes:update') && n.update_available && n.online && <button className="btn sm" onClick={() => update(n.name)} aria-label={`Update agent on ${n.name}`}>Update</button>}
                       {can(me, 'nodes:write') && <button className="btn sm danger" onClick={() => remove(n.name)} aria-label={`Remove ${n.name}`}>Remove</button>}
                     </div>
                   </td>

@@ -8,6 +8,18 @@ export type Me = {
 export type Node = {
   name: string; labels: Record<string, string>; services: Record<string, number>;
   last_seen: string | null; version: string | null; cert_expires_at: string; online: boolean; stale: boolean;
+  arch: string | null; update_available: boolean;
+};
+export type NodeUpdate = {
+  node: string; wave: number; from_version: string | null; to_version: string;
+  status: 'queued' | 'sent' | 'succeeded' | 'failed' | 'skipped'; sent_at: string | null; finished_at: string | null; error: string | null;
+};
+export type Rollout = {
+  id: string; selector: { node?: string; labels?: Record<string, string> }; status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+  auto: boolean; created_by: string; created_at: string; finished_at: string | null; nodes: NodeUpdate[];
+};
+export type Rollouts = {
+  releases: Record<string, string>; auto_update: { labels: Record<string, string>; hours_utc: string } | null; rollouts: Rollout[];
 };
 export type Grant = {
   id: string; user_id: string; node_id: string; node_name: string; service: string; login: string; reason: string;

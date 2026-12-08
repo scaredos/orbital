@@ -73,7 +73,7 @@ What Orbital is designed to do. The [roadmap](#roadmap) says which parts exist t
 - **Device-bound credentials** using TPM / Secure Enclave keys where available
 - **Live revocation**: remove someone from an SSO group and their open sessions end within a minute
 - Agents verify an orchestrator-signed grant on every stream, so a compromised orchestrator can't reach ports a host never exposed
-- CA keys encrypted at rest; release binaries signed and verified on self-update
+- CA keys encrypted at rest; agent updates signed with an offline release key and verified by the agent itself
 - Post-quantum ready: hybrid **X25519MLKEM768** key exchange and **ML-DSA** for the agent channel
 
 ### Audit & oversight
@@ -82,6 +82,11 @@ What Orbital is designed to do. The [roadmap](#roadmap) says which parts exist t
 - **Watch live** sessions read-only, and kill them instantly
 - Approval queue, break-glass alerts, signed webhooks, JSON audit stream for your SIEM
 - Fine-grained RBAC with built-in admin, team-admin, auditor and read-only roles
+
+### Fleet
+- See every node's agent version, and which ones are behind the release the orchestrator ships
+- **Remote agent updates** per node or by label, staged (one node, 10%, the rest) and halted on the first failure
+- Agents roll themselves back if a new build can't reconnect; opt-in auto-update by label in a maintenance window
 
 ## Adding a node
 
@@ -111,7 +116,7 @@ More in [usage](docs/usage.md).
 
 ## Portal
 
-The orchestrator serves the web portal at its public URL: nodes, add-node with a customized agent download, access requests (reason, approval, break-glass), the approval queue, audit with session replay, live view of running sessions, the policy editor, roles, and a browser SSH terminal that goes through the same recorded relay as `orbital ssh`. Dark and light themes.
+The orchestrator serves the web portal at its public URL: nodes, add-node with a customized agent download, access requests (reason, approval, break-glass), agent versions and staged updates, the approval queue, audit with session replay, live view of running sessions, the policy editor, roles, and a browser SSH terminal that goes through the same recorded relay as `orbital ssh`. Dark and light themes.
 
 To work on it: `cd web && npm ci && ORBITAL_URL=https://localhost:8443 npm run dev`. `npm run build` writes `web/dist`, which the orchestrator embeds at compile time. [`web/samples/portal.html`](web/samples/portal.html) is the original static mockup.
 
@@ -135,7 +140,8 @@ docs/             quickstart, installation, usage, OpenAPI spec
 - [ ] **HTTPS apps.** Wildcard app proxy with request logs
 - [ ] **Desktops.** RDP/VNC through guacd with recording
 - [ ] **Any TCP.** `orbital proxy` for databases and other TCP services
-- [ ] **Production readiness.** Key rotation and backup, shared recording storage, release binaries and images, agent self-update, metrics, TPM / Secure Enclave device keys
+- [x] **Agent updates.** Version reporting, signed remote updates with staged rollouts and rollback, opt-in auto-update
+- [ ] **Production readiness.** Key rotation and backup, shared recording storage, release binaries and images, metrics, TPM / Secure Enclave device keys
 - [ ] **Later.** ACME DNS-01 certificates, direct peer-to-peer data path, Windows & macOS agents
 
 ## Contributing

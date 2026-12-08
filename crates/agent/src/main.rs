@@ -1,6 +1,7 @@
 //! orbital-agent: `install` (reads its own trailer, enrolls, sets up systemd + sshd), `run` (daemon), `uninstall`.
 
 mod install;
+mod update;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -145,6 +146,7 @@ async fn run(dir: PathBuf) -> Result<()> {
         cfg: Mutex::new(cfg.clone()),
     });
     eprintln!("orbital-agent {} node {} ({}) starting", orbital_proto::VERSION, cfg.name, cfg.node_id);
+    update::arm_rollback(&cfg.state_dir);
     for url in cfg.orch_urls {
         spawn_dialer(&agent, url);
     }
@@ -178,15 +180,18 @@ fn spawn_dialer(agent: &Arc<Agent>, url: String) {
 async fn tunnel(agent: &Arc<Agent>, url: &str) -> Result<()> {
     let mut tls = tls_connect(url, client_tls(&agent.dir)?).await?;
     let services = agent.cfg.lock().unwrap().services.clone();
-    write_msg(&mut tls, &Hello::Connect { version: orbital_proto::VERSION.into(), services }).await?;
+    let hello = Hello::Connect { version: orbital_proto::VERSION.into(), arch: std::env::consts::ARCH.into(), services };
+    write_msg(&mut tls, &hello).await?;
     match read_msg::<_, HelloReply>(&mut tls).await? {
         HelloReply::Ok => {}
         HelloReply::Error { msg } => bail!("orchestrator rejected us: {msg}"),
         other => bail!("unexpected reply {other:?}"),
     }
     eprintln!("[{url}] tunnel up");
-    let (m, mut inbound) = mux::spawn(tls, mux::Mode::Client);
-    let ctrl = m.open().await?;
+    let state_dir = agent.cfg.lock().unwrap().state_dir.clone();
+    update::confirm(&state_dir);
+    let (mx, mut inbound) = mux::spawn(tls, mux::Mode::Client);
+    let ctrl = mx.open().await?;
     let (mut r, mut w) = tokio::io::split(ctrl);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Control>>(8);
     tokio::spawn(async move {
@@ -251,6 +256,12 @@ async fn tunnel(agent: &Arc<Agent>, url: &str) -> Result<()> {
                     c.cert_not_after = not_after;
                     c.save(&agent.dir)?;
                     eprintln!("certificate rotated, valid until {not_after}");
+                }
+                // inline on purpose: one update at a time, and a successful one never returns
+                Control::Update { version, sha256, size, signature } => {
+                    let e = update::apply(&mx, &state_dir, &version, &sha256, size, &signature).await.unwrap_err();
+                    eprintln!("update to {version} failed: {e:#}");
+                    write_msg(&mut w, &Control::UpdateFailed { error: format!("{e:#}") }).await?;
                 }
                 _ => {}
             },

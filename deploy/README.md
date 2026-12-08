@@ -31,12 +31,35 @@ All settings are flags or `ORBITAL_*` env vars (`orbital-orchestrator --help`). 
 | `ORBITAL_ADMIN_GROUP` | OIDC group bound to the built-in `admin` role |
 | `ORBITAL_ADMIN_PASSWORD` | Enables the break-glass local admin (`orbital login --local`) |
 | `ORBITAL_WEBHOOK_URL`, `ORBITAL_WEBHOOK_SECRET` | Every audit event is POSTed as JSON, signed `X-Orbital-Signature: sha256=<hmac>` |
+| `ORBITAL_AGENT_DIR` | Agent binaries `orbital-agent-<arch>` and their release signatures `orbital-agent-<arch>.sig` (default `/usr/share/orbital/agents`, where the image puts them) |
+| `ORBITAL_AUTO_UPDATE_LABELS` | Opt-in auto-update: nodes carrying all of these labels (`k=v,k=v`, e.g. `auto_update=true`) are moved to the bundled agent release. Unset = off |
+| `ORBITAL_AUTO_UPDATE_HOURS` | UTC hours in which auto-update may start a rollout: `2-4` (default) is 02:00-03:59, `22-2` wraps past midnight |
 
 Every audit event is also written to stdout as one JSON line (`{"audit": {...}}`) for your log shipper.
 Recordings (`*.cast`, asciicast v2) live in `$ORBITAL_DATA_DIR/recordings`; each session row stores the file's SHA-256.
 
 `/healthz` returns 200 only while Postgres answers. On SIGTERM the orchestrator ends its live sessions with a
 visible reason and waits up to 10 seconds for their recordings to be finalized, so give it at least that long to stop.
+
+## Agent updates
+
+The image bundles the agent it was built with, signed with a release key (see
+[installation](../docs/installation.md#release-signing)). Nodes show their agent version, and
+`update available` when they run an older one. `orbital node update <name>`, `orbital node update --label k=v`,
+or the portal's Agent updates page start a rollout: one node first, then the next 10%, then the rest, each
+wave only after the one before it succeeded. The first failure halts the rollout. Needs `nodes:update` on
+every node involved and a fresh sign-in.
+
+The orchestrator sends the agent the version, hash and signature; the agent checks the signature against
+the release key compiled into it, refuses downgrades, downloads the binary over its tunnel, checks it runs,
+keeps the old one as `orbital-agent.prev` and re-execs. If the new binary does not get a tunnel up within
+120 seconds the agent puts the old one back. The orchestrator marks a node failed when the agent reports an
+error or does not reconnect on the new version within 180 seconds. Every step is an audit event
+(`rollout.started`, `node.update_sent`, `node.updated`, `node.update_failed`, `rollout.succeeded`,
+`rollout.failed`, `rollout.cancelled`).
+
+Auto-update uses the same rollouts, started by `auto-update` inside `ORBITAL_AUTO_UPDATE_HOURS`, one at a
+time. A node whose update to a release failed is not retried automatically for a day.
 
 When the portal uses its self-issued certificate, hand users `$ORBITAL_DATA_DIR/ca.pem` and have them run
 `orbital login https://orbital.example.com --ca ca.pem`.
@@ -68,9 +91,9 @@ state-changing request carries the session's CSRF token. Approving or denying, b
 policy or role changes need a fresh SSO login: the portal sends the user back to the IdP with
 `max_age=300` first. CLI tokens get the same check: the CLI reopens the browser for a fresh sign-in and retries.
 
-Permissions: `nodes:read nodes:write policy:read policy:write audit:read recordings:view
+Permissions: `nodes:read nodes:write nodes:update policy:read policy:write audit:read recordings:view
 sessions:kill approvals:decide devices:write rbac:write`. The built-in roles `admin`, `team-admin`,
-`auditor` and `read-only` are seeded rows; add custom roles and bind roles to OIDC groups on the
+`auditor` and `read-only` are seeded rows (`nodes:update`, remote agent updates, is in `admin` and `team-admin`); add custom roles and bind roles to OIDC groups on the
 portal's Roles page. A binding can be scoped to a team: its permissions then cover only nodes
 labelled `team=<team>` (`policy:write`, `devices:write` and `rbac:write` are never team-scoped).
 A team admin's join tokens must pin `team=<team>`; token labels override what the installer reports.

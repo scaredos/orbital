@@ -260,7 +260,7 @@ pub const STEP_UP_SECS: i64 = 300;
 /// Every permission a role can carry. Node-related ones can be scoped to a team (nodes labelled team=<team>).
 pub const CATALOG: &[&str] = &[
     "nodes:read", "nodes:write", "policy:read", "policy:write", "audit:read", "recordings:view",
-    "sessions:kill", "approvals:decide", "devices:write", "rbac:write",
+    "sessions:kill", "approvals:decide", "devices:write", "rbac:write", "nodes:update",
 ];
 /// Global-only: a team-scoped binding never grants these.
 const GLOBAL_ONLY: &[&str] = &["policy:write", "devices:write", "rbac:write"];

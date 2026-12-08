@@ -3,7 +3,7 @@
 use crate::{
     auth::{self, err, ApiResult, User},
     policy::{self, Decision, Rule},
-    rbac, replica_urls,
+    rbac, replica_urls, update,
     ssh::{self, GrantRow, GRANT_SELECT},
     web, App, AppRef,
 };
@@ -37,6 +37,8 @@ pub async fn serve(app: AppRef) -> Result<()> {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/join", post(join_token))
         .route("/v1/nodes/{name}", delete(remove_node))
+        .route("/v1/rollouts", get(update::list).post(update::create))
+        .route("/v1/rollouts/{id}/cancel", post(update::cancel))
         .route("/dl/{token}", get(download_agent))
         .route("/v1/policy", get(get_policy).put(put_policy))
         .route("/v1/grants", post(create_grant).get(my_grants))
@@ -84,10 +86,10 @@ pub async fn load_rules(app: &App) -> Result<Vec<Rule>> {
 async fn list_nodes(State(app): State<AppRef>, user: User) -> ApiResult<Json<Value>> {
     let rules = load_rules(&app).await?;
     type Labels = sqlx::types::Json<BTreeMap<String, String>>;
-    let rows: Vec<(String, Labels, Value, Option<DateTime<Utc>>, Option<String>, DateTime<Utc>, bool, bool)> = sqlx::query_as(
+    let rows: Vec<(String, Labels, Value, Option<DateTime<Utc>>, Option<String>, DateTime<Utc>, bool, bool, Option<String>)> = sqlx::query_as(
         "SELECT name, labels, services, last_seen, version, cert_expires_at,
                 last_seen > now() - interval '90 seconds',
-                last_seen IS NULL OR last_seen < now() - make_interval(days => $1)
+                last_seen IS NULL OR last_seen < now() - make_interval(days => $1), arch
          FROM nodes ORDER BY name",
     )
     .bind(app.cfg.stale_days as i32)
@@ -96,9 +98,10 @@ async fn list_nodes(State(app): State<AppRef>, user: User) -> ApiResult<Json<Val
     Ok(Json(json!(rows
         .into_iter()
         .filter(|r| user.has_for("nodes:read", &r.1) || rules.iter().any(|rule| policy::applies(rule, &user.groups, &r.1)))
-        .map(|(name, labels, services, last_seen, version, cert_expires, online, stale)| json!({
+        .map(|(name, labels, services, last_seen, version, cert_expires, online, stale, arch)| json!({
             "name": name, "labels": labels, "services": services, "last_seen": last_seen, "version": version,
-            "cert_expires_at": cert_expires, "online": online, "stale": stale
+            "cert_expires_at": cert_expires, "online": online, "stale": stale, "arch": arch,
+            "update_available": update::outdated(&app, arch.as_deref(), version.as_deref()),
         }))
         .collect::<Vec<_>>())))
 }

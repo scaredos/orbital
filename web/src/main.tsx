@@ -10,6 +10,7 @@ import { Approvals } from './views/Approvals';
 import { Audit } from './views/Audit';
 import { Policy } from './views/Policy';
 import { Roles } from './views/Roles';
+import { Updates } from './views/Updates';
 import { Live, Terminal } from './views/Terminal';
 
 
@@ -40,6 +41,7 @@ function Shell({ me }: { me: Me }) {
   const nav: [string, string, string, boolean][] = [
     ['nodes', 'nodes', 'Nodes', true],
     ['add-node', 'plus', 'Add node', can(me, 'nodes:write')],
+    ['updates', 'update', 'Agent updates', can(me, 'nodes:read')],
     ['request', 'request', 'Request access', true],
     ['approvals', 'approvals', 'Approvals', can(me, 'approvals:decide')],
     ['audit', 'audit', 'Audit & replay', can(me, 'audit:read')],
@@ -51,6 +53,7 @@ function Shell({ me }: { me: Me }) {
   const screens: Record<string, React.ReactNode> = {
     nodes: <Nodes />,
     'add-node': <AddNode />,
+    updates: <Updates />,
     request: <Request node={arg} />,
     approvals: <Approvals />,
     audit: <Audit session={arg} />,

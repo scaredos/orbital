@@ -105,7 +105,16 @@ it at once.
 ```bash
 orbital node add              # print a one-time install command (see installation)
 orbital node rm <name>        # revoke the node's certificate and outstanding grants
+orbital node update <name>    # update its agent to the release bundled with the orchestrator
+orbital node update --label env=dev --label team=web   # staged rollout to every matching node
+orbital node update <name> --force                     # reinstall even if already on that version
+orbital node rollouts                                  # recent rollouts and per-node status
+orbital node rollouts --cancel <id>
 ```
+
+`orbital ls` lists nodes; `orbital node update` with no name and no label targets every node you hold
+`nodes:update` for. Updates need a fresh sign-in. How rollouts are staged and rolled back:
+[`deploy/README.md`](../deploy/README.md#agent-updates).
 
 ### Devices and users
 
@@ -124,7 +133,7 @@ Roles, their permissions and which OIDC groups hold them are managed on the port
 ## The portal
 
 Open the orchestrator's URL in a browser and sign in with SSO. It offers everything above plus a
-browser SSH terminal: nodes and add-node, access requests, the approval queue, audit with session
+browser SSH terminal: nodes and add-node, agent updates, access requests, the approval queue, audit with session
 replay, live view, the policy editor and roles. Browser sessions go through the same relay as
 `orbital ssh`, so they are approved, recorded and revocable in the same way.
 

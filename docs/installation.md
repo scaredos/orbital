@@ -26,8 +26,31 @@ docker build --target orchestrator -t orbital/orchestrator .
 ```
 
 The image contains `orbital-orchestrator` and one stock agent binary for the architecture it was built
-on, in `/usr/share/orbital/agents/orbital-agent-<arch>`. To enroll nodes of the other architecture,
-build the agent for it and add the file to that directory (`ORBITAL_AGENT_DIR`).
+on, in `/usr/share/orbital/agents/orbital-agent-<arch>`, with its release signature next to it
+(`orbital-agent-<arch>.sig`). To enroll and update nodes of the other architecture, build and sign the
+agent for it with the same release key and add both files to that directory (`ORBITAL_AGENT_DIR`).
+
+### Release signing
+
+Agents install remote updates only when they are signed by the release key whose public half was
+compiled into them, so a compromised orchestrator cannot push its own code to your hosts. Create the
+key once, keep it offline, and pass it to every build as a build secret:
+
+```bash
+od -An -tx1 -N32 /dev/urandom | tr -d ' 
+' > release.key      # hex ed25519 seed
+docker build --secret id=orbital_release_key,src=release.key --target orchestrator -t orbital/orchestrator .
+```
+
+Without the secret the build prints a warning and signs with a throwaway key: its agents then accept
+updates only from that same build, so a later image cannot update them. Agents built outside Docker
+without `ORBITAL_RELEASE_PUBKEY` accept no remote updates at all. To sign an agent built elsewhere:
+
+```bash
+export ORBITAL_RELEASE_PUBKEY=$(cargo run -q -p orbital-proto --bin orbital-release -- pubkey release.key)
+cargo build --release -p orbital-agent --target aarch64-unknown-linux-musl
+cargo run -q -p orbital-proto --bin orbital-release -- sign release.key   target/aarch64-unknown-linux-musl/release/orbital-agent 0.1.0 aarch64 > orbital-agent-aarch64.sig
+```
 
 To build the CLI for a workstation, with a Rust toolchain:
 
@@ -160,5 +183,9 @@ configuration and the sshd change.
 
 ## Upgrading
 
-Rebuild the image and restart the orchestrator; database migrations apply at startup. There is no
-agent self-update yet.
+Rebuild the image (with the same release key) and restart the orchestrator; database migrations apply
+at startup. Then update the agents from the orchestrator: `orbital node update --label env=dev` (or the
+portal's Agent updates page) rolls the new bundled agent out in stages, and nodes labelled with
+`ORBITAL_AUTO_UPDATE_LABELS` update themselves in the configured window. See
+[`deploy/README.md`](../deploy/README.md#agent-updates). Agents installed before remote updates existed
+must be reinstalled once.

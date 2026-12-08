@@ -6,6 +6,7 @@ mod rbac;
 mod sftp;
 mod ssh;
 mod tunnel;
+mod update;
 mod web;
 
 use anyhow::{Context, Result};
@@ -86,6 +87,12 @@ pub struct Config {
     pub recheck_secs: u64,
     #[arg(long, env = "ORBITAL_STALE_DAYS", default_value = "7")]
     pub stale_days: i64,
+    /// Opt-in auto-update: nodes carrying all of these labels (k=v,k=v) get the bundled agent release
+    #[arg(long, env = "ORBITAL_AUTO_UPDATE_LABELS")]
+    pub auto_update_labels: Option<String>,
+    /// UTC hours during which auto-update may start rollouts, e.g. 2-4 (02:00-03:59) or 22-2
+    #[arg(long, env = "ORBITAL_AUTO_UPDATE_HOURS", default_value = "2-4")]
+    pub auto_update_hours: String,
 }
 
 pub struct App {
@@ -158,7 +165,7 @@ async fn main() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
     let mut cfg = Config::parse();
     // compose passes unset vars as "": treat empty as absent (an empty break-glass password must never work)
-    for v in [&mut cfg.admin_password, &mut cfg.webhook_url, &mut cfg.oidc_issuer, &mut cfg.oidc_client_secret, &mut cfg.tls_cert, &mut cfg.tls_key, &mut cfg.kek_file, &mut cfg.kek, &mut cfg.client_ip_header] {
+    for v in [&mut cfg.admin_password, &mut cfg.webhook_url, &mut cfg.oidc_issuer, &mut cfg.oidc_client_secret, &mut cfg.tls_cert, &mut cfg.tls_key, &mut cfg.kek_file, &mut cfg.kek, &mut cfg.client_ip_header, &mut cfg.auto_update_labels] {
         if v.as_deref() == Some("") {
             *v = None;
         }
@@ -204,6 +211,7 @@ async fn main() -> Result<()> {
     tokio::spawn(ssh::recheck_loop(app.clone()));
     close_orphaned_sessions(&app).await;
     tokio::spawn(prune_loop(app.clone()));
+    tokio::spawn(update::driver_loop(app.clone()));
     tokio::select! {
         r = api::serve(app.clone()) => r,
         _ = shutdown_signal() => {

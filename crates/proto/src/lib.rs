@@ -90,7 +90,13 @@ pub enum Hello {
         services: BTreeMap<String, u16>,
     },
     /// mTLS connection: start the yamux session.
-    Connect { version: String, services: BTreeMap<String, u16> },
+    Connect {
+        version: String,
+        /// `std::env::consts::ARCH` (x86_64, aarch64); empty from agents that predate remote updates
+        #[serde(default)]
+        arch: String,
+        services: BTreeMap<String, u16>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -119,6 +125,38 @@ pub enum Control {
     Replicas { urls: Vec<String> },
     Renew { csr_pem: String },
     Renewed { cert_pem: String, not_after: u64 },
+    /// Orchestrator -> agent: install this release. `signature` is hex ed25519 over [`release_message`].
+    Update { version: String, sha256: String, size: u64, signature: String },
+    /// Agent -> orchestrator, first message on a stream the agent opens: send the binary with this hash.
+    /// The reply is the raw bytes (no framing); the size was announced in `Update`.
+    Fetch { sha256: String },
+    /// Agent -> orchestrator: the update was refused or could not be installed.
+    UpdateFailed { error: String },
+}
+
+/// Largest agent binary an update may carry.
+pub const MAX_AGENT_SIZE: u64 = 64 << 20;
+
+/// What the release key signs: binding version and arch stops a valid binary being replayed as another release.
+pub fn release_message(version: &str, arch: &str, sha256: &str) -> Vec<u8> {
+    format!("orbital-agent-release
+{version}
+{arch}
+{sha256}").into_bytes()
+}
+
+pub fn verify_release(key: &VerifyingKey, version: &str, arch: &str, sha256: &str, signature_hex: &str) -> Result<()> {
+    let sig: [u8; 64] = hex::decode(signature_hex)?.try_into().map_err(|_| anyhow!("bad signature length"))?;
+    key.verify(&release_message(version, arch, sha256), &Signature::from_bytes(&sig))
+        .context("bad release signature")
+}
+
+/// Dotted numeric comparison ("0.10.0" > "0.9.3"); anything after `-` or `+` is ignored.
+pub fn version_lt(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.split(['-', '+']).next().unwrap_or("").split('.').map(|p| p.parse().unwrap_or(0)).collect()
+    };
+    parse(a) < parse(b)
 }
 
 /// First message on an orchestrator-opened data stream.
@@ -298,6 +336,18 @@ mod tests {
         let (body, sig) = tok.split_once('.').unwrap();
         let tampered = format!("{}x.{sig}", body);
         assert!(verify_grant(&key.verifying_key(), &tampered, 999).is_err());
+    }
+
+    #[test]
+    fn release_signature_and_versions() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let sig = hex::encode(key.sign(&release_message("0.2.0", "x86_64", "ab")).to_bytes());
+        let vk = key.verifying_key();
+        verify_release(&vk, "0.2.0", "x86_64", "ab", &sig).unwrap();
+        assert!(verify_release(&vk, "0.2.0", "aarch64", "ab", &sig).is_err(), "other arch");
+        assert!(verify_release(&vk, "0.1.0", "x86_64", "ab", &sig).is_err(), "other version");
+        assert!(verify_release(&vk, "0.2.0", "x86_64", "cd", &sig).is_err(), "other binary");
+        assert!(version_lt("0.9.3", "0.10.0") && !version_lt("0.10.0", "0.9.3") && !version_lt("1.0.0", "1.0.0"));
     }
 
     #[tokio::test]

@@ -14,6 +14,9 @@ pub struct Tunnel {
     pub mux: mux::Mux,
     pub conn_id: u64,
     pub cancel: CancellationToken,
+    /// messages to write on the node's control stream
+    pub ctrl: tokio::sync::mpsc::Sender<Control>,
+    pub arch: String,
 }
 
 static CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -62,7 +65,7 @@ async fn handle(app: AppRef, acceptor: TlsAcceptor, sock: tokio::net::TcpStream)
             };
             write_msg(&mut tls, &reply).await
         }
-        Hello::Connect { version, services } => {
+        Hello::Connect { version, arch, services } => {
             let der = peer.context("client certificate required")?;
             let (node_id, serial) = cert_identity(&der)?;
             let revoked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM revoked_certs WHERE serial = $1)")
@@ -70,13 +73,14 @@ async fn handle(app: AppRef, acceptor: TlsAcceptor, sock: tokio::net::TcpStream)
                 .fetch_one(&app.db)
                 .await?;
             let known: Option<String> = sqlx::query_scalar(
-                "UPDATE nodes SET last_seen = now(), version = $3, services = $4
+                "UPDATE nodes SET last_seen = now(), version = $3, services = $4, arch = NULLIF($5, '')
                  WHERE id = $1 AND (cert_serial = $2 OR prev_serial = $2) RETURNING name",
             )
             .bind(node_id)
             .bind(&serial)
             .bind(&version)
             .bind(sqlx::types::Json(&services))
+            .bind(&arch)
             .fetch_optional(&app.db)
             .await?;
             let name = match (revoked, known) {
@@ -88,7 +92,8 @@ async fn handle(app: AppRef, acceptor: TlsAcceptor, sock: tokio::net::TcpStream)
                 }
             };
             write_msg(&mut tls, &HelloReply::Ok).await?;
-            run_tunnel(app, tls, node_id, name).await
+            crate::update::on_connect(&app, node_id, &version).await;
+            run_tunnel(app, tls, node_id, name, arch).await
         }
     }
 }
@@ -144,18 +149,20 @@ async fn enroll(
     })
 }
 
-async fn run_tunnel<T>(app: AppRef, io: T, node_id: Uuid, name: String) -> Result<()>
+async fn run_tunnel<T>(app: AppRef, io: T, node_id: Uuid, name: String, arch: String) -> Result<()>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (m, mut inbound) = mux::spawn(io, mux::Mode::Server);
     let conn_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
     let cancel = CancellationToken::new();
-    if let Some(old) = app.tunnels.lock().await.insert(node_id, Tunnel { mux: m.clone(), conn_id, cancel: cancel.clone() }) {
+    let (ctrl, mut ctrl_rx) = tokio::sync::mpsc::channel(4);
+    let t = Tunnel { mux: m.clone(), conn_id, cancel: cancel.clone(), ctrl, arch: arch.clone() };
+    if let Some(old) = app.tunnels.lock().await.insert(node_id, t) {
         old.cancel.cancel();
     }
     tracing::info!("node {name} ({node_id}) connected");
-    let res = control(&app, &mut inbound, node_id, &cancel).await;
+    let res = control(&app, &mut inbound, &mut ctrl_rx, node_id, &arch, &cancel).await;
     {
         let mut t = app.tunnels.lock().await;
         if t.get(&node_id).map(|t| t.conn_id) == Some(conn_id) {
@@ -167,9 +174,11 @@ where
 }
 
 async fn control(
-    app: &App,
+    app: &AppRef,
     inbound: &mut tokio::sync::mpsc::UnboundedReceiver<mux::Stream>,
+    outbox: &mut tokio::sync::mpsc::Receiver<Control>,
     node_id: Uuid,
+    arch: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let ctrl = timeout(Duration::from_secs(10), inbound.recv()).await?.context("no control stream")?;
@@ -190,8 +199,17 @@ async fn control(
         tokio::select! {
             _ = cancel.cancelled() => bail!("tunnel cancelled"),
             _ = tick.tick() => write_msg(&mut w, &Control::Replicas { urls: replica_urls(app).await }).await?,
-            // the agent opens no other streams; anything extra is dropped
-            s = inbound.recv() => if s.is_none() { bail!("connection closed") },
+            Some(c) = outbox.recv() => write_msg(&mut w, &c).await?,
+            // besides the control stream the agent only opens update downloads
+            s = inbound.recv() => {
+                let s = s.context("connection closed")?;
+                let (app, arch) = (app.clone(), arch.to_string());
+                tokio::spawn(async move {
+                    if let Err(e) = crate::update::serve_fetch(app, s, arch).await {
+                        tracing::warn!("agent stream: {e:#}");
+                    }
+                });
+            }
             m = rx.recv() => match m.context("control closed")?? {
                 Control::Heartbeat => {
                     sqlx::query("UPDATE nodes SET last_seen = now() WHERE id = $1").bind(node_id).execute(&app.db).await?;
@@ -203,6 +221,7 @@ async fn control(
                     app.audit("node.cert_rotated", "info", None, json!({"node_id": node_id, "serial": serial})).await;
                     write_msg(&mut w, &Control::Renewed { cert_pem, not_after }).await?;
                 }
+                Control::UpdateFailed { error } => crate::update::on_failed(app, node_id, &error).await,
                 other => tracing::debug!("ignoring control message {other:?}"),
             },
         }

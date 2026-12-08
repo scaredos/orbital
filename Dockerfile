@@ -13,11 +13,23 @@ WORKDIR /src
 COPY . .
 # embedded into the orchestrator by rust-embed
 COPY --from=web /web/dist web/dist
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# Release signing: agents accept remote updates only when signed by the key whose public half is compiled
+# into them. Pass a hex 32-byte ed25519 seed as the build secret orbital_release_key and keep it offline;
+# without it the build signs with a throwaway key, so its agents accept updates only from this same build.
+RUN --mount=type=secret,id=orbital_release_key \
+    --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --workspace --locked \
+    cargo build --release --locked -p orbital-proto --bin orbital-release \
+ && if [ -s /run/secrets/orbital_release_key ]; then cp /run/secrets/orbital_release_key /tmp/release.key; \
+    else echo "WARNING: no orbital_release_key build secret, signing agents with a throwaway key"; \
+         od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > /tmp/release.key; fi \
+ && export ORBITAL_RELEASE_PUBKEY=$(target/release/orbital-release pubkey /tmp/release.key) \
+ && cargo build --release --workspace --locked \
  && mkdir /out \
  && cp target/release/orbital-orchestrator target/release/orbital-agent target/release/orbital /out/ \
+ && target/release/orbital-release sign /tmp/release.key /out/orbital-agent \
+      "$(/out/orbital-agent --version | awk '{print $2}')" "$(uname -m)" > /out/orbital-agent.sig \
+ && rm /tmp/release.key \
  && size=$(stat -c %s /out/orbital-agent) \
  && echo "orbital-agent: $size bytes" \
  && test "$size" -lt 10485760 || { echo "agent size gate failed: >= 10MB"; exit 1; }
@@ -26,8 +38,8 @@ FROM alpine:3.20 AS orchestrator
 RUN apk add --no-cache ca-certificates && adduser -D -H -u 10001 orbital \
  && mkdir -p /var/lib/orbital/recordings /usr/share/orbital/agents && chown -R orbital /var/lib/orbital
 COPY --from=builder /out/orbital-orchestrator /usr/local/bin/
-COPY --from=builder /out/orbital-agent /tmp/orbital-agent
-RUN mv /tmp/orbital-agent /usr/share/orbital/agents/orbital-agent-$(uname -m)
+COPY --from=builder /out/orbital-agent /out/orbital-agent.sig /tmp/
+RUN a=/usr/share/orbital/agents/orbital-agent-$(uname -m) && mv /tmp/orbital-agent $a && mv /tmp/orbital-agent.sig $a.sig
 USER orbital
 VOLUME /var/lib/orbital
 EXPOSE 8443 8444
