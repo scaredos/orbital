@@ -35,6 +35,7 @@ All settings are flags or `ORBITAL_*` env vars (`orbital-orchestrator --help`). 
 | `ORBITAL_AUTO_UPDATE_LABELS` | Opt-in auto-update: nodes carrying all of these labels (`k=v,k=v`, e.g. `auto_update=true`) are moved to the bundled agent release. Unset = off |
 | `ORBITAL_AUTO_UPDATE_HOURS` | UTC hours in which auto-update may start a rollout: `2-4` (default) is 02:00-03:59, `22-2` wraps past midnight |
 | `ORBITAL_APPS_DOMAIN` | Base domain for HTTPS apps, e.g. `apps.orbital.example.com` (unset = off). See below |
+| `ORBITAL_APPS_TLS_UPSTREAMS` | App services whose upstream speaks HTTPS, comma separated (e.g. `proxmox`). Others get plain HTTP. See below |
 
 Every audit event is also written to stdout as one JSON line (`{"audit": {...}}`) for your log shipper.
 Recordings (`*.cast`, asciicast v2) live in `$ORBITAL_DATA_DIR/recordings`; each session row stores the file's SHA-256.
@@ -124,8 +125,13 @@ who is watching. It attaches on the replica that holds the session.
 
 With `ORBITAL_APPS_DOMAIN=apps.orbital.example.com`, a service a node exposes (`orbital-agent install --expose
 grafana=3000`) is reachable at `https://grafana.apps.orbital.example.com`. If several nodes expose the same
-name, use `https://<service>--<node>.apps.orbital.example.com`. The upstream speaks plain HTTP/1.1 on the
+name, use `https://<service>--<node>.apps.orbital.example.com`. The upstream speaks HTTP/1.1 on the
 node's localhost; WebSockets and streamed bodies pass through. Service names in host names are lowercase.
+
+Upstreams are plain HTTP unless the service is listed in `ORBITAL_APPS_TLS_UPSTREAMS` (e.g. `proxmox`, whose
+web UI on :8006 only speaks HTTPS). The upstream certificate is not verified: the hop is from the agent to
+the node's own localhost, inside the agent's mTLS tunnel, and such services usually carry a self-signed
+certificate. The setting is by service name, for every node.
 
 DNS: point a wildcard record at the orchestrator (or its load balancer), next to the portal's record:
 

@@ -26,7 +26,8 @@ use hyper_util::rt::TokioIo;
 use orbital_proto::{now, sha256_hex, GrantClaims};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Instant};
+use rustls::pki_types::{CertificateDer, ServerName};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 const APP_COOKIE: &str = "orbital_app";
@@ -364,6 +365,63 @@ fn sanitize_request(h: &mut HeaderMap, upgrade: bool) {
     }
 }
 
+async fn send_upstream<T>(io: T, req: Request) -> anyhow::Result<Response<hyper::body::Incoming>>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut send, conn) = hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(io)).await?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    Ok(send.send_request(req).await?)
+}
+
+/// TLS to an HTTPS upstream (e.g. Proxmox on :8006). The hop runs inside the agent's mTLS tunnel to the
+/// node's own localhost, where such services almost always carry a self-signed certificate, so the
+/// certificate is not verified; signatures still are, so the session keys are the upstream's.
+// ponytail: no verification of the upstream cert; add a per-service CA/fingerprint pin if a node's
+// localhost can't be trusted.
+fn upstream_tls() -> Arc<rustls::ClientConfig> {
+    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let provider = rustls::crypto::CryptoProvider::get_default().cloned().expect("crypto provider installed in main");
+        let mut c = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
+            .with_no_client_auth();
+        c.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(c)
+    })
+    .clone()
+}
+
+#[derive(Debug)]
+struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AnyCert {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 async fn proxy(app: &AppRef, ctx: Ctx, host: String, mut req: Request, log: RequestLog) -> ApiResult<Response> {
     let upgrade = req.headers().contains_key(header::UPGRADE);
     let down_version = req.version(); // answer in the client's HTTP version, whatever the app spoke
@@ -396,11 +454,13 @@ async fn proxy(app: &AppRef, ctx: Ctx, host: String, mut req: Request, log: Requ
     // ponytail: one tunnel stream per request, no upstream connection pooling
     let upstream = async {
         let stream = tunnel::open_stream(app, ctx.node_id, claims).await?;
-        let (mut send, conn) = hyper::client::conn::http1::Builder::new().handshake(TokioIo::new(stream)).await?;
-        tokio::spawn(async move {
-            let _ = conn.with_upgrades().await;
-        });
-        anyhow::Ok(send.send_request(Request::from_parts(parts, body)).await?)
+        let req = Request::from_parts(parts, body);
+        if app.cfg.apps_tls_upstreams.iter().any(|s| s.eq_ignore_ascii_case(&ctx.service)) {
+            let tls = tokio_rustls::TlsConnector::from(upstream_tls()).connect(ServerName::try_from("localhost")?, stream).await?;
+            send_upstream(tls, req).await
+        } else {
+            send_upstream(stream, req).await
+        }
     };
     let mut resp = match upstream.await {
         Ok(r) => r,

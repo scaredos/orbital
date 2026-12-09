@@ -46,6 +46,10 @@ pub struct Config {
     /// Base domain for HTTPS apps: <service>.<apps_domain> reaches that service (needs a wildcard DNS record); unset = off
     #[arg(long, env = "ORBITAL_APPS_DOMAIN")]
     pub apps_domain: Option<String>,
+    /// App services whose upstream speaks HTTPS (comma separated, e.g. `proxmox`); others get plain HTTP.
+    /// The upstream certificate is not verified (see apps.rs).
+    #[arg(long, env = "ORBITAL_APPS_TLS_UPSTREAMS", value_delimiter = ',')]
+    pub apps_tls_upstreams: Vec<String>,
     #[arg(long, env = "ORBITAL_KEK_FILE")]
     pub kek_file: Option<String>,
     #[arg(long, env = "ORBITAL_KEK", hide_env_values = true)]
@@ -175,6 +179,7 @@ async fn main() -> Result<()> {
             *v = None;
         }
     }
+    cfg.apps_tls_upstreams.retain(|s| !s.trim().is_empty());
 
     if let Some(d) = &cfg.apps_domain {
         let portal_host = cfg.public_url.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("");

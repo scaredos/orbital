@@ -9,6 +9,7 @@ x-orch-env: &orch-env
   ORBITAL_TLS_SANS: orchestrator,orchestrator2,localhost
   # HTTPS apps at <service>.apps.orbital.test (the E2E points curl at the orchestrator with --connect-to)
   ORBITAL_APPS_DOMAIN: apps.orbital.test
+  ORBITAL_APPS_TLS_UPSTREAMS: tlsweb # served by app.py over HTTPS with a self-signed cert
   ORBITAL_KEK_FILE: /run/secrets/orbital_kek
   ORBITAL_OIDC_ISSUER: http://keycloak:8080/realms/orbital
   ORBITAL_OIDC_CLIENT_ID: orbital

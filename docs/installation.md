@@ -116,7 +116,8 @@ that are easy to get wrong:
   certificate they need nothing. The agent port always uses Orbital's CA; agents pin it at enrollment.
 - **HTTPS apps.** Set `ORBITAL_APPS_DOMAIN` (e.g. `apps.orbital.example.com`) and a wildcard DNS record
   for it pointing at the orchestrator; a service `grafana` is then served at `https://grafana.<apps domain>`.
-  A BYO certificate must also cover `*.<apps domain>`. Upstreams must speak plain HTTP. See
+  A BYO certificate must also cover `*.<apps domain>`. Upstreams are plain HTTP unless listed in
+  `ORBITAL_APPS_TLS_UPSTREAMS` (e.g. `proxmox`). See
   [`deploy/README.md`](../deploy/README.md#https-apps).
 - **Behind a reverse proxy**, set `ORBITAL_CLIENT_IP_HEADER`, or every break-glass attempt appears to
   come from the proxy and the throttle locks everyone out together.

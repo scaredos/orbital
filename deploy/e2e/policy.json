@@ -21,7 +21,7 @@
     "name": "devs-web",
     "groups": ["devs"],
     "node_labels": { "env": "dev" },
-    "services": ["web"],
+    "services": ["web", "tlsweb"],
     "max_ttl_secs": 3600
   }
 ]

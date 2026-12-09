@@ -138,7 +138,7 @@ docs/             quickstart, installation, usage, OpenAPI spec
 
 - [x] **Core.** Enrollment, tunnels, SSO, policy, approvals, recorded SSH via CLI, docker-compose
 - [x] **Portal.** Full web UI, browser SSH terminal, live view, roles
-- [x] **HTTPS apps.** Wildcard app proxy with request logs (plain-HTTP upstreams)
+- [x] **HTTPS apps.** Wildcard app proxy with request logs, plain-HTTP or HTTPS upstreams
 - [ ] **Desktops.** RDP/VNC through guacd with recording
 - [ ] **Any TCP.** `orbital proxy` for databases and other TCP services
 - [x] **Agent updates.** Version reporting, signed remote updates with staged rollouts and rollback, opt-in auto-update

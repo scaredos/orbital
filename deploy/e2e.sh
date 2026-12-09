@@ -36,7 +36,7 @@ echo "== enroll node"
 cmd=$(as alice orbital node add 2>/dev/null)
 dl=$(printf '%s' "$cmd" | grep -o "https://[^'?]*/dl/[^'?]*" | head -1)
 [ -n "$dl" ] || fail "no download url in: $cmd"
-$DC exec -T host sh -c "curl -fsS --cacert /ca.pem \"$dl?arch=\$(uname -m)\" -o /tmp/orbital-agent && chmod +x /tmp/orbital-agent && /tmp/orbital-agent install -y --name test --label env=dev --expose ssh=22 --expose web=8080" \
+$DC exec -T host sh -c "curl -fsS --cacert /ca.pem \"$dl?arch=\$(uname -m)\" -o /tmp/orbital-agent && chmod +x /tmp/orbital-agent && /tmp/orbital-agent install -y --name test --label env=dev --expose ssh=22 --expose web=8080 --expose tlsweb=8444" \
   || fail "agent install"
 $DC exec -d host runuser -u orbital -- /opt/orbital/orbital-agent run
 online() { as alice orbital ls | grep -E '^test +online'; }
@@ -177,6 +177,14 @@ printf '%s' "$echo" | $DC exec -T client python3 /e2e/appcheck.py jwt /tmp/jwks.
 pass "app got X-Orbital-User/-Email and an X-Orbital-JWT that verifies against JWKS; spoofed X-Orbital-* headers stripped"
 $DC exec -T client python3 /e2e/appcheck.py upgrade /tmp/appjar-alice web.apps.orbital.test >/dev/null || fail "upgrade through the app proxy"
 pass "Upgrade (WebSocket-style) request piped through to the app"
+$DC exec -d host python3 /e2e/app.py 8444 tls
+TLSAPP=https://tlsweb.apps.orbital.test:8443
+json alice "$csrf_alice" /v1/grants '{"node":"test","service":"tlsweb","reason":"https upstream e2e"}' | grep -q '"status":"approved"' || fail "tlsweb grant"
+url=$(json alice "$csrf_alice" /v1/apps/open '{"app":"tlsweb"}' | jq 'd["url"]') || fail "no handoff url for tlsweb"
+ac alice -o /dev/null "$url" || fail "tlsweb handoff"
+echo=$(ac alice "$TLSAPP/echo?from=tls") || fail "tlsweb request"
+printf '%s' "$echo" | grep -q '"x-orbital-user": "alice"' || fail "HTTPS upstream app: $echo"
+pass "HTTPS upstream with a self-signed certificate reached through the app proxy"
 
 csrf_bob=$($DC exec -T client sh /e2e/portal-login.sh bob bob-dev-pw) && [ -n "$csrf_bob" ] || fail "portal login bob"
 code=$(json bob "$csrf_bob" /v1/apps/open '{"app":"web"}' -o /dev/null -w '%{http_code}')
@@ -189,7 +197,7 @@ sleep 1
 pc carol "$ORCH/v1/audit?kind=http.request&limit=50" | jq "next(e for e in d if e['actor'] == 'alice' and e['data']['path'] == '/echo' and e['data']['status'] == 200 and e['data']['bytes'] > 0 and e['data']['method'] == 'GET')" >/dev/null \
   || fail "no http.request audit row for alice's GET /echo"
 pc carol "$ORCH/v1/audit?kind=http.request&limit=50" | grep -q 'from=e2e' && fail "query string leaked into the request log"
-reqs=$(pc carol $ORCH/v1/sessions | jq "next(s['requests'] for s in d if s['protocol'] == 'https' and not s['ended_at'])") || fail "no live https session row"
+reqs=$(pc carol $ORCH/v1/sessions | jq "next(s['requests'] for s in d if s['protocol'] == 'https' and s['service'] == 'web' and not s['ended_at'])") || fail "no live https session row"
 [ "$reqs" -ge 2 ] || fail "https session counts $reqs requests"
 pass "each app request is an audit row (method, path, status, bytes, duration); session lists $reqs requests"
 
