@@ -96,7 +96,23 @@ pub enum Hello {
         #[serde(default)]
         arch: String,
         services: BTreeMap<String, u16>,
+        /// Networks (CIDR) the agent may dial network targets in, from its config.toml. None = an agent that
+        /// predates network targets: it must never be sent `Control::Targets`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_networks: Option<Vec<String>>,
+        /// OpenSSH public key the agent signs SSH-target logins with (the private key never leaves the node)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh_key: Option<String>,
     },
+}
+
+/// A `host:port` on the node's network that the node proxies to, like a local service.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Target {
+    /// "ssh", "http" or "https"
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -132,6 +148,13 @@ pub enum Control {
     Fetch { sha256: String },
     /// Agent -> orchestrator: the update was refused or could not be installed.
     UpdateFailed { error: String },
+    /// Orchestrator -> agent (only to agents that reported `allow_networks`): the node's network targets.
+    /// The agent still dials only addresses inside its own allow_networks.
+    Targets { targets: BTreeMap<String, Target> },
+    /// Orchestrator -> agent: replace the node SSH key; the agent answers with `SshKey`.
+    RotateSshKey,
+    /// Agent -> orchestrator: the node SSH key's new public half.
+    SshKey { public_key: String },
 }
 
 /// Largest agent binary an update may carry.
@@ -163,12 +186,53 @@ pub fn version_lt(a: &str, b: &str) -> bool {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct StreamOpen {
     pub token: String,
+    /// Instead of connecting: sign this SSH userauth request (base64) with the node SSH key. Only for a grant
+    /// to an SSH network target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct StreamReply {
     pub ok: bool,
     pub error: Option<String>,
+    /// base64 raw Ed25519 signature, answering `StreamOpen::sign`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+// ---------------------------------------------------------------- networks
+
+/// "10.0.0.0/24", "fd00::/8" or a bare address (a single host).
+pub fn parse_cidr(s: &str) -> Result<(std::net::IpAddr, u8)> {
+    let (ip, bits) = match s.trim().split_once('/') {
+        Some((ip, b)) => (ip.parse::<std::net::IpAddr>()?, Some(b.parse::<u8>()?)),
+        None => (s.trim().parse()?, None),
+    };
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let bits = bits.unwrap_or(max);
+    if bits > max {
+        bail!("bad prefix length in {s:?}");
+    }
+    Ok((ip, bits))
+}
+
+/// Whether `ip` lies in one of `nets` (CIDR strings; unparsable entries match nothing).
+pub fn in_networks(ip: std::net::IpAddr, nets: &[String]) -> bool {
+    let ip = ip.to_canonical();
+    let bits = |a: std::net::IpAddr| match a {
+        std::net::IpAddr::V4(v) => (u32::from(v) as u128, 32),
+        std::net::IpAddr::V6(v) => (u128::from(v), 128),
+    };
+    let (addr, len) = bits(ip);
+    nets.iter().filter_map(|n| parse_cidr(n).ok()).any(|(net, prefix)| {
+        let (net, nlen) = bits(net.to_canonical());
+        if nlen != len || prefix == 0 {
+            return nlen == len;
+        }
+        let shift = len - prefix as u32;
+        addr >> shift == net >> shift
+    })
 }
 
 // ---------------------------------------------------------------- grant tokens
@@ -348,6 +412,18 @@ mod tests {
         assert!(verify_release(&vk, "0.1.0", "x86_64", "ab", &sig).is_err(), "other version");
         assert!(verify_release(&vk, "0.2.0", "x86_64", "cd", &sig).is_err(), "other binary");
         assert!(version_lt("0.9.3", "0.10.0") && !version_lt("0.10.0", "0.9.3") && !version_lt("1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn networks() {
+        let nets = vec!["10.0.0.0/24".to_string(), "192.168.1.9".into(), "fd00::/8".into(), "junk".into()];
+        let has = |a: &str| in_networks(a.parse().unwrap(), &nets);
+        assert!(has("10.0.0.5") && has("10.0.0.255") && has("192.168.1.9") && has("fd12::1") && has("::ffff:10.0.0.7"));
+        assert!(!has("10.0.1.5") && !has("192.168.1.10") && !has("127.0.0.1") && !has("fe80::1"));
+        assert!(in_networks("8.8.8.8".parse().unwrap(), &["0.0.0.0/0".into()]));
+        assert!(!in_networks("::1".parse().unwrap(), &["0.0.0.0/0".into()]));
+        assert!(!in_networks("10.0.0.1".parse().unwrap(), &[]));
+        assert!(parse_cidr("10.0.0.0/33").is_err() && parse_cidr("10.0.0/8").is_err());
     }
 
     #[tokio::test]

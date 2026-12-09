@@ -43,7 +43,7 @@ Traditional VPNs hand out network access. Orbital hands out **access to one serv
 
 1. **Agents** run on each host as an unprivileged, sandboxed systemd service and keep an outbound mTLS tunnel to every orchestrator replica.
 2. **Users** authenticate with SSO, pick a target, and give a reason. If the matching rule requires approval, an approver signs off in the portal.
-3. **The orchestrator** issues a short-lived, signed grant and relays the session through the agent's tunnel. The agent independently verifies every grant and only exposes the services you chose at install time.
+3. **The orchestrator** issues a short-lived, signed grant and relays the session through the agent's tunnel. The agent independently verifies every grant and only exposes the services you chose at install time, plus network targets inside the networks you allowed.
 4. **Everything is logged**: who, what, when, why, how long, and for SSH, exactly what was typed and printed.
 
 ## Documentation
@@ -63,6 +63,7 @@ What Orbital is designed to do. The [roadmap](#roadmap) says which parts exist t
 |---|---|
 | **SSH** | Native `ssh`, `scp`, `rsync` and VS Code Remote-SSH via `orbital setup`, plus a browser terminal |
 | **HTTPS apps** | Internal web apps on `app.apps.example.com`, behind SSO, with a signed identity JWT passed to the app |
+| **Network targets** | Devices a node can reach but can't run an agent (switches, BMCs, appliances): SSH and web access through the node, configured per node in the portal |
 | **RDP / VNC** | Full desktops in the browser via Apache Guacamole |
 | **Any TCP** | `orbital proxy db-01:5432` for databases and everything else |
 
@@ -73,6 +74,8 @@ What Orbital is designed to do. The [roadmap](#roadmap) says which parts exist t
 - **Device-bound credentials** using TPM / Secure Enclave keys where available
 - **Live revocation**: remove someone from an SSO group and their open sessions end within a minute
 - Agents verify an orchestrator-signed grant on every stream, so a compromised orchestrator can't reach ports a host never exposed
+- Network targets stay inside the networks each node allows at install (`--allow-network`), so a compromised orchestrator can't turn a node into an open proxy
+- Devices behind a node trust a per-node SSH key that is generated on the node and never leaves it; the agent signs each login, and the key rotates from the portal
 - CA keys encrypted at rest; agent updates signed with an offline release key and verified by the agent itself
 - Post-quantum ready: hybrid **X25519MLKEM768** key exchange and **ML-DSA** for the agent channel
 
@@ -99,7 +102,8 @@ curl -fsSL 'https://orbital.example.com/dl/<one-time-token>?arch='$(uname -m) -o
 
 The installer asks for a node name, labels and which listening ports to expose, enrolls the host, makes
 sshd trust the Orbital SSH CA and installs a systemd service. Every prompt has a flag
-(`-y --name … --label … --expose ssh=22`) for Ansible, cloud-init and friends. Details in
+(`-y --name … --label … --expose ssh=22 --allow-network 10.0.0.0/24`) for Ansible, cloud-init and friends.
+Devices on the node's network are then added as network targets from the node's **Targets** page. Details in
 [installation](docs/installation.md#5-add-a-node).
 
 ## Connecting
@@ -111,13 +115,15 @@ orbital setup                               # one-time: wires *.orbital into ~/.
 ssh deploy@web-01.orbital
 # Reason for accessing deploy@web-01: Deploy hotfix 4.12.1
 # deploy@web-01:~$
+
+orbital ssh admin@switch1--web-01            # a network target behind web-01
 ```
 
 More in [usage](docs/usage.md).
 
 ## Portal
 
-The orchestrator serves the web portal at its public URL: nodes, add-node with a customized agent download, access requests (reason, approval, break-glass), agent versions and staged updates, the approval queue, audit with session replay, live view of running sessions, the policy editor, roles, and a browser SSH terminal that goes through the same recorded relay as `orbital ssh`. Dark and light themes.
+The orchestrator serves the web portal at its public URL: nodes and their network targets and node SSH keys, add-node with a customized agent download, access requests (reason, approval, break-glass), agent versions and staged updates, the approval queue, audit with session replay, live view of running sessions, the policy editor, roles, and a browser SSH terminal that goes through the same recorded relay as `orbital ssh`. Dark and light themes.
 
 To work on it: `cd web && npm ci && ORBITAL_URL=https://localhost:8443 npm run dev`. `npm run build` writes `web/dist`, which the orchestrator embeds at compile time. [`web/samples/portal.html`](web/samples/portal.html) is the original static mockup.
 
@@ -139,6 +145,7 @@ docs/             quickstart, installation, usage, OpenAPI spec
 - [x] **Core.** Enrollment, tunnels, SSO, policy, approvals, recorded SSH via CLI, docker-compose
 - [x] **Portal.** Full web UI, browser SSH terminal, live view, roles
 - [x] **HTTPS apps.** Wildcard app proxy with request logs, plain-HTTP or HTTPS upstreams
+- [x] **Network targets.** SSH and web devices behind a node, agent-side CIDR allowlist, per-node SSH key kept on the node
 - [ ] **Desktops.** RDP/VNC through guacd with recording
 - [ ] **Any TCP.** `orbital proxy` for databases and other TCP services
 - [x] **Agent updates.** Version reporting, signed remote updates with staged rollouts and rollback, opt-in auto-update

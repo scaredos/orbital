@@ -9,7 +9,8 @@ KEEP=1 deploy/e2e.sh   # same, but leaves the stack running
 
 The stack (`deploy/docker-compose.yml`): two orchestrator replicas, Postgres, guacd (idle until RDP/VNC support lands),
 Keycloak with the `orbital` realm (users `alice` / `carol` / `bob`, see `keycloak/orbital-realm.json`),
-a Debian `host` running sshd, and a `client` with OpenSSH + the `orbital` CLI.
+a Debian `host` running sshd, a `device` (sshd and a web app that only reach Orbital as network targets
+of `host`), and a `client` with OpenSSH + the `orbital` CLI.
 
 ## Orchestrator configuration
 
@@ -83,7 +84,8 @@ When the portal uses its self-issued certificate, hand users `$ORBITAL_DATA_DIR/
 }
 ```
 
-`root` is only reachable when a rule lists `"root"` literally. `emergency: true` lets the requester
+`services` names the node's own services and its network targets alike. `logins` apply to SSH: the
+service `ssh` and SSH network targets. `root` is only reachable when a rule lists `"root"` literally. `emergency: true` lets the requester
 self-approve with `orbital ssh --emergency` (high-severity audit + webhook, session flagged).
 
 ## Portal sessions and roles
@@ -99,6 +101,30 @@ sessions:kill approvals:decide devices:write rbac:write`. The built-in roles `ad
 portal's Roles page. A binding can be scoped to a team: its permissions then cover only nodes
 labelled `team=<team>` (`policy:write`, `devices:write` and `rbac:write` are never team-scoped).
 A team admin's join tokens must pin `team=<team>`; token labels override what the installer reports.
+Adding, changing or removing a node's network targets and rotating its node SSH key need `nodes:write`
+on that node, so a team admin manages the targets of their team's nodes only.
+
+## Network targets
+
+A node's network targets (portal: **Nodes → Targets**; API: `/v1/nodes/{name}/targets/{target}`) are
+devices on its network it proxies to. The orchestrator stores them in `nodes.targets` and every replica
+pushes the list over each agent's control channel when the agent connects, after any change
+(`LISTEN/NOTIFY`) and every `ORBITAL_RECHECK_SECS`. Agents that predate network targets are never sent
+the list (the portal says so).
+
+Trust stays with the node: its agent dials a target only if the address lies inside the
+`allow_networks` it was installed with (see [installation](../docs/installation.md#network-targets)).
+The orchestrator also refuses target addresses outside them, but that check is only a convenience.
+
+SSH targets authenticate the relay with the **node SSH key**. It is generated on the node and never
+leaves it: for each login the relay sends the SSH userauth request to the agent with a grant for that
+target, and the agent signs it if it is a login request for its own key and the grant's service is an
+SSH target. The key is not stored on the orchestrator, so a database and KEK leak exposes no device
+credentials. Rotation (`POST /v1/nodes/{name}/ssh-key/rotate`) is done by the agent, which reports the
+new public key. The device's host key is not pinned (the hop runs inside the agent's tunnel).
+
+Web targets (`http`, `https`) are HTTPS apps like a node's own services. `https` targets get TLS without
+certificate verification, as `ORBITAL_APPS_TLS_UPSTREAMS` gives local services.
 
 ## Automation and service accounts
 
@@ -131,7 +157,8 @@ node's localhost; WebSockets and streamed bodies pass through. Service names in 
 Upstreams are plain HTTP unless the service is listed in `ORBITAL_APPS_TLS_UPSTREAMS` (e.g. `proxmox`, whose
 web UI on :8006 only speaks HTTPS). The upstream certificate is not verified: the hop is from the agent to
 the node's own localhost, inside the agent's mTLS tunnel, and such services usually carry a self-signed
-certificate. The setting is by service name, for every node.
+certificate. The setting is by service name, for every node. Network targets say it themselves (kind
+`https`; see below).
 
 DNS: point a wildcard record at the orchestrator (or its load balancer), next to the portal's record:
 

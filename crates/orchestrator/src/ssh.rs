@@ -1,6 +1,7 @@
-//! SSH relay: terminates the user's SSH (Orbital user cert, device-bound), opens upstream to the node's
-//! sshd through the agent tunnel with a 5-minute Orbital node-CA cert, relays + records (asciicast v2),
-//! audits SFTP file ops, and kills live sessions whose access is revoked.
+//! SSH relay: terminates the user's SSH (Orbital user cert, device-bound), opens upstream through the agent
+//! tunnel to the node's sshd (5-minute Orbital node-CA cert) or to an SSH network target (the node SSH key,
+//! which stays on the agent: the agent signs the login), relays + records (asciicast v2), audits SFTP file
+//! ops, and kills live sessions whose access is revoked.
 
 use crate::{auth::User, keys::mint_ssh_cert, policy, sftp::SftpAudit, tunnel, AppRef};
 use anyhow::{bail, Context, Result};
@@ -159,11 +160,39 @@ struct Ctx {
 
 struct Mitm(Arc<Ctx>);
 
+/// Signs an SSH network target login with the node SSH key, by asking the agent holding it.
+struct NodeKey<'a> {
+    app: &'a AppRef,
+    node_id: Uuid,
+    claims: GrantClaims,
+}
+
+#[derive(Debug)]
+struct SignError(String);
+impl From<russh::SendError> for SignError {
+    fn from(_: russh::SendError) -> Self {
+        SignError("upstream connection closed".into())
+    }
+}
+
+impl russh::Signer for NodeKey<'_> {
+    type Error = SignError;
+    async fn auth_sign(&mut self, _key: &russh::keys::agent::AgentIdentity, _hash: Option<HashAlg>, mut data: Vec<u8>) -> Result<Vec<u8>, SignError> {
+        let sig = tunnel::ssh_sign(self.app, self.node_id, &self.claims, &data).await.map_err(|e| SignError(format!("{e:#}")))?;
+        // russh wants the request back with the signature blob appended: string(string alg, string sig)
+        let alg = b"ssh-ed25519";
+        for part in [&((alg.len() + sig.len() + 8) as u32).to_be_bytes()[..], &(alg.len() as u32).to_be_bytes(), alg, &(sig.len() as u32).to_be_bytes(), &sig] {
+            data.extend_from_slice(part);
+        }
+        Ok(data)
+    }
+}
+
 struct Up;
 impl client::Handler for Up {
     type Error = russh::Error;
-    // The upstream hop is localhost sshd behind the agent's authenticated mTLS tunnel.
-    // ponytail: no host-key pinning on that hop; pin sshd host keys reported by the agent if needed.
+    // The upstream hop is the node's localhost sshd, or a device on its network, behind the agent's mTLS tunnel.
+    // ponytail: no host-key pinning on that hop; pin host keys (per node / per target) if the network can't be trusted.
     async fn check_server_key(&mut self, _k: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -205,22 +234,33 @@ impl Mitm {
         let claims = GrantClaims {
             grant_id: g.id.to_string(),
             node_id: g.node_id.to_string(),
-            service: "ssh".into(),
+            service: g.service.clone(),
             user: c.user.username.clone(),
             exp: now() + 60,
         };
-        let stream = tunnel::open_stream(&c.app, g.node_id, claims).await?;
+        let stream = tunnel::open_stream(&c.app, g.node_id, claims.clone()).await?;
         let mut up = client::connect_stream(Arc::new(client::Config::default()), stream, Up).await?;
-        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
-        let cert = mint_ssh_cert(
-            &c.app.keys.ssh_node_ca,
-            key.public_key(),
-            &format!("orbital:{}:{}", c.session_id, c.user.username),
-            &g.login,
-            300,
-        )?;
-        if !up.authenticate_openssh_cert(g.login.clone(), Arc::new(key), cert).await?.success() {
-            bail!("node sshd rejected the Orbital certificate (is TrustedUserCAKeys set and does {:?} exist?)", g.login);
+        if g.service == "ssh" {
+            let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+            let cert = mint_ssh_cert(
+                &c.app.keys.ssh_node_ca,
+                key.public_key(),
+                &format!("orbital:{}:{}", c.session_id, c.user.username),
+                &g.login,
+                300,
+            )?;
+            if !up.authenticate_openssh_cert(g.login.clone(), Arc::new(key), cert).await?.success() {
+                bail!("node sshd rejected the Orbital certificate (is TrustedUserCAKeys set and does {:?} exist?)", g.login);
+            }
+        } else {
+            // an SSH network target: devices trust the node SSH key, not a CA
+            let pk: Option<String> = sqlx::query_scalar("SELECT ssh_key FROM nodes WHERE id = $1").bind(g.node_id).fetch_one(&c.app.db).await?;
+            let pk = russh::keys::PublicKey::from_openssh(&pk.context("the node's agent has not reported an SSH key")?)?;
+            let mut signer = NodeKey { app: &c.app, node_id: g.node_id, claims };
+            let ok = up.authenticate_publickey_with(g.login.clone(), pk, None, &mut signer).await.map_err(|e| anyhow::anyhow!("signing with the node key: {}", e.0))?;
+            if !ok.success() {
+                bail!("{} rejected the node SSH key for {:?} (add the key shown in the portal to that user's authorized_keys)", g.service, g.login);
+            }
         }
         *c.upstream.lock().await = Some(Arc::new(up));
 
@@ -255,7 +295,7 @@ impl Mitm {
         let audited = c
             .app
             .audit("session.started", sev, Some(&c.user.username),
-                json!({"session": c.session_id, "grant": g.id, "node": g.node_name, "login": g.login, "reason": g.reason,
+                json!({"session": c.session_id, "grant": g.id, "node": g.node_name, "service": g.service, "login": g.login, "reason": g.reason,
                        "emergency": g.emergency, "web": c.web}))
             .await;
         if !audited {
@@ -549,6 +589,11 @@ pub async fn recheck_loop(app: AppRef) {
 }
 
 async fn recheck(app: &AppRef, refresh_idp: bool) -> Result<()> {
+    // network targets may have changed on any replica; a failed push must not hold up the checks below
+    if let Err(e) = crate::tunnel::push_targets(app).await {
+        tracing::warn!("pushing network targets failed: {e:#}");
+    }
+
     // drop tunnels of removed nodes
     let tunnel_ids: Vec<Uuid> = app.tunnels.lock().await.keys().copied().collect();
     if !tunnel_ids.is_empty() {
@@ -624,7 +669,7 @@ async fn check_session(app: &AppRef, rules: &[policy::Rule], sid: Uuid, device: 
     if dev_revoked.is_some() {
         return Ok(Some("device revoked".into()));
     }
-    let req = policy::Request { username: &username, groups: &groups, node_labels: &labels, service: &service, login: &login, emergency };
+    let req = policy::Request { username: &username, groups: &groups, node_labels: &labels, service: &service, login: &login, emergency, ssh: true };
     if let policy::Decision::Deny(why) = policy::evaluate(rules, &req) {
         return Ok(Some(format!("access revoked: {why}")));
     }

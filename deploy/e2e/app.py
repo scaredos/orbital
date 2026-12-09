@@ -6,7 +6,7 @@ usage: app.py <port> [tls]   (tls: serve HTTPS with a throwaway self-signed cert
   GET /ws    -> with an Upgrade header: 101, then echoes raw bytes until the client closes
   anything else -> a plain-text greeting
 """
-import json, sys
+import json, os, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -54,7 +54,7 @@ def self_signed():
     return ctx
 
 
-srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), App)
+srv = ThreadingHTTPServer((os.environ.get("BIND", "127.0.0.1"), int(sys.argv[1])), App)
 if sys.argv[2:] == ["tls"]:
     srv.socket = self_signed().wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()

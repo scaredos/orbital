@@ -14,7 +14,7 @@ export function Nodes() {
   const envs = [...new Set(list.map(n => n.labels.env).filter(Boolean))].sort();
   const shown = list.filter(n =>
     (filter === 'all' || (filter === 'offline' ? !n.online : n.labels.env === filter)) &&
-    (!search || [n.name, ...Object.entries(n.labels).map(([k, v]) => `${k}=${v}`), ...Object.keys(n.services)].some(s => s.toLowerCase().includes(search))));
+    (!search || [n.name, ...Object.entries(n.labels).map(([k, v]) => `${k}=${v}`), ...Object.keys(n.services), ...Object.keys(n.targets ?? {})].some(s => s.toLowerCase().includes(search))));
   const live = sessions?.filter(s => !s.ended_at) ?? [];
   const today = sessions?.filter(s => s.recording_sha256 && new Date(s.started_at).toDateString() === new Date().toDateString()) ?? [];
   const pending = approvals?.filter(a => a.status === 'pending') ?? [];
@@ -63,13 +63,17 @@ export function Nodes() {
                     <div className="small mono">cert until {new Date(n.cert_expires_at).toLocaleDateString()}</div>
                   </td>
                   <td><Labels labels={n.labels} /></td>
-                  <td><div className="row">{Object.entries(n.services).map(([s, p]) => <span key={s} className={`chip ${n.online ? 'acc' : ''}`}>{s} :{p}</span>)}</div></td>
+                  <td><div className="row">
+                    {Object.entries(n.services).map(([s, p]) => <span key={s} className={`chip ${n.online ? 'acc' : ''}`}>{s} :{p}</span>)}
+                    {Object.entries(n.targets ?? {}).map(([s, t]) => <span key={s} className="chip" title={`${t.kind} network target`}>{s} → {t.host}:{t.port}</span>)}
+                  </div></td>
                   <td className="small">{n.version ?? '—'}{n.update_available && <> · <span className="chip warn">update available</span></>}{n.stale && <> · <span className="chip bad">stale</span></>}</td>
                   <td className="small" style={{ color: n.online ? undefined : 'var(--bad)' }}>{ago(n.last_seen)}</td>
                   <td>
                     <div className="row" style={{ flexWrap: 'nowrap' }}>
                       {n.online ? <a className="btn sm" href={`#request/${encodeURIComponent(n.name)}`}>Connect</a> : <button className="btn sm" disabled>Offline</button>}
                       {can(me, 'nodes:update') && n.update_available && n.online && <button className="btn sm" onClick={() => update(n.name)} aria-label={`Update agent on ${n.name}`}>Update</button>}
+                      {can(me, 'nodes:write') && <a className="btn sm" href={`#node/${encodeURIComponent(n.name)}`} aria-label={`Network targets of ${n.name}`}>Targets</a>}
                       {can(me, 'nodes:write') && <button className="btn sm danger" onClick={() => remove(n.name)} aria-label={`Remove ${n.name}`}>Remove</button>}
                     </div>
                   </td>
