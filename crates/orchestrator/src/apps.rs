@@ -469,7 +469,15 @@ async fn proxy(app: &AppRef, ctx: Ctx, host: String, mut req: Request, log: Requ
             let tls = tokio_rustls::TlsConnector::from(upstream_tls()).connect(name, stream).await?;
             send_upstream(tls, req).await
         } else {
-            send_upstream(stream, req).await
+            let r = send_upstream(stream, req).await?;
+            // an HTTPS-only app (Proxmox) answers plain HTTP with a redirect to https://<this host>: say so, don't loop
+            let to_https_here = r.headers().get(header::LOCATION).and_then(|l| l.to_str().ok()).and_then(|l| l.strip_prefix("https://"))
+                .and_then(|l| l.split(['/', ':']).next())
+                .is_some_and(|h| h.eq_ignore_ascii_case(&host));
+            if r.status().is_redirection() && to_https_here {
+                anyhow::bail!("the app only speaks HTTPS; add {:?} to ORBITAL_APPS_TLS_UPSTREAMS", ctx.service);
+            }
+            Ok(r)
         }
     };
     let mut resp = match upstream.await {

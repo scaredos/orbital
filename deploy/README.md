@@ -158,7 +158,8 @@ Upstreams are plain HTTP unless the service is listed in `ORBITAL_APPS_TLS_UPSTR
 web UI on :8006 only speaks HTTPS). The upstream certificate is not verified: the hop is from the agent to
 the node's own localhost, inside the agent's mTLS tunnel, and such services usually carry a self-signed
 certificate. The setting is by service name, for every node. Network targets say it themselves (kind
-`https`; see below).
+`https`; see below). A plain-HTTP upstream that redirects to `https://` on the app's own host gets a 502
+naming this setting, rather than a redirect loop.
 
 DNS: point a wildcard record at the orchestrator (or its load balancer), next to the portal's record:
 
