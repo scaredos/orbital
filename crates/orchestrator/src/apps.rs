@@ -83,7 +83,7 @@ async fn resolve(app: &App, label: &str) -> ApiResult<(Uuid, String, BTreeMap<St
         // SSH targets are reached over SSH, never as a web app
         sqlx::query_as(
             "SELECT id, name, labels FROM nodes WHERE (services ? $1 OR (targets ? $1 AND targets->$1->>'kind' <> 'ssh'))
-               AND ($2::text IS NULL OR name = $2) ORDER BY name",
+               AND ($2::text IS NULL OR lower(name) = $2) ORDER BY name", // host labels arrive lowercased
         )
             .bind(service)
             .bind(node)
