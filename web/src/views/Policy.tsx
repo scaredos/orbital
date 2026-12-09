@@ -41,7 +41,7 @@ export function Policy() {
       </div>
       {error && <Callout kind="bad">{error}</Callout>}
       {msg && <div className="mb-4"><Callout kind={msg[0]}>{msg[1]}</Callout></div>}
-      <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
+      <div className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)]">
         <div className="flex flex-col gap-2 rise" style={{ '--i': 1 } as React.CSSProperties} role="listbox" aria-label="Rules">
           {rules.map((x, i) => (
             <button key={i} className="rule" role="option" aria-selected={i === sel} onClick={() => setSel(i)}>

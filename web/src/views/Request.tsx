@@ -81,7 +81,7 @@ export function Request({ node: preset, service: presetSvc, app }: { node?: stri
     <>
       <div className="rise"><h1>{app ? `Open ${app}` : 'Request access'}</h1><p className="sub">Every session needs a reason. Some rules also need an approver.</p></div>
       {app && <div className="mb-4"><Callout kind="warn"><b className="mono">{app}.{me.apps_domain}</b> is protected by Orbital. Say why you need it; every request is logged.</Callout></div>}
-      <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
         <form className="card pad rise" style={{ '--i': 1 } as React.CSSProperties} onSubmit={submit}>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="field"><label className="f" htmlFor="r-node">Node</label>

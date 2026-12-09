@@ -51,7 +51,7 @@ export function AddNode() {
         <div className={cls(2)}><i>{step > 2 ? '✓' : 2}</i>Install</div>
         <div className={cls(3)}><i>3</i>Online</div>
       </div>
-      <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
         <div className="card pad rise" style={{ '--i': 2 } as React.CSSProperties}>
           <div className="field"><label className="f">Architecture</label>
             <Seg label="Architecture" value={arch} onChange={setArch} options={[['x86_64', 'x86_64'], ['aarch64', 'aarch64']]} /></div>

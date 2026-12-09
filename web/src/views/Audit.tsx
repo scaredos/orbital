@@ -35,7 +35,7 @@ export function Audit({ session: selected }: { session?: string }) {
       </div>
       {error && <p className="small" style={{ color: 'var(--bad)' }}>{error}</p>}
       {tab === 'events' ? <Events /> : (
-        <div className="grid gap-4 xl:grid-cols-[1.3fr_1fr]">
+        <div className="grid gap-4 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">
           <div className="card rise" style={{ '--i': 1 } as React.CSSProperties}>
             <div className="row pad" style={{ paddingBottom: 0 }}>
               <Seg label="Filter sessions" value={filter} onChange={setFilter}
