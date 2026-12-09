@@ -18,7 +18,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
-use orbital_proto::{append_trailer, sha256_hex, strip_trailer, AgentTrailer};
+use orbital_proto::{append_trailer, in_networks, sha256_hex, strip_trailer, AgentTrailer, Control, Target};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc};
@@ -41,6 +41,8 @@ pub async fn serve(app: AppRef) -> Result<()> {
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/join", post(join_token))
         .route("/v1/nodes/{name}", get(get_node).patch(set_node_labels).delete(remove_node))
+        .route("/v1/nodes/{name}/targets/{target}", put(put_target).delete(delete_target))
+        .route("/v1/nodes/{name}/ssh-key/rotate", post(rotate_ssh_key))
         .route("/v1/join-tokens", get(list_join_tokens))
         .route("/v1/join-tokens/{id}", delete(revoke_join_token))
         .route("/v1/replicas", get(list_replicas))
@@ -110,10 +112,11 @@ async fn get_node(State(app): State<AppRef>, user: User, Path(name): Path<String
 async fn visible_nodes(app: &App, user: &User, only: Option<&str>) -> ApiResult<Vec<Value>> {
     let rules = load_rules(app).await?;
     type Labels = sqlx::types::Json<BTreeMap<String, String>>;
-    let rows: Vec<(String, Labels, Value, Option<DateTime<Utc>>, Option<String>, DateTime<Utc>, bool, bool, Option<String>)> = sqlx::query_as(
+    type Row = (String, Labels, Value, Option<DateTime<Utc>>, Option<String>, DateTime<Utc>, bool, bool, Option<String>, Value, Option<Value>, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
         "SELECT name, labels, services, last_seen, version, cert_expires_at,
                 last_seen > now() - interval '90 seconds',
-                last_seen IS NULL OR last_seen < now() - make_interval(days => $1), arch
+                last_seen IS NULL OR last_seen < now() - make_interval(days => $1), arch, targets, allow_networks, ssh_key
          FROM nodes WHERE $2::text IS NULL OR name = $2 ORDER BY name",
     )
     .bind(app.cfg.stale_days as i32)
@@ -123,9 +126,10 @@ async fn visible_nodes(app: &App, user: &User, only: Option<&str>) -> ApiResult<
     Ok(rows
         .into_iter()
         .filter(|r| user.has_for("nodes:read", &r.1) || rules.iter().any(|rule| policy::applies(rule, &user.groups, &r.1)))
-        .map(|(name, labels, services, last_seen, version, cert_expires, online, stale, arch)| json!({
+        .map(|(name, labels, services, last_seen, version, cert_expires, online, stale, arch, targets, allow_networks, ssh_key)| json!({
             "name": name, "labels": labels, "services": services, "last_seen": last_seen, "version": version,
             "cert_expires_at": cert_expires, "online": online, "stale": stale, "arch": arch,
+            "targets": targets, "allow_networks": allow_networks, "ssh_key": ssh_key,
             "update_available": update::outdated(app, arch.as_deref(), version.as_deref()),
         }))
         .collect())
@@ -151,6 +155,119 @@ async fn set_node_labels(State(app): State<AppRef>, user: User, Path(name): Path
     app.audit("node.labels_changed", "warn", Some(&user.username), json!({"node": name, "from": old, "to": b.labels})).await;
     app.notify_change().await;
     Ok(Json(json!({"node": name, "labels": b.labels})))
+}
+
+/// Target names are service names: matched by policy, used in app host names (`<name>.<apps domain>`).
+fn valid_target_name(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c))
+        && !s.starts_with('-')
+        && !s.contains("--")
+}
+
+fn valid_host(s: &str) -> bool {
+    (1..=253).contains(&s.len()) && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c))
+}
+
+/// Adds or replaces one network target. The agent dials it only inside its own allow_networks, so this is
+/// checked here too (for addresses; host names are resolved and checked by the agent).
+async fn put_target(State(app): State<AppRef>, user: User, Path((name, target)): Path<(String, String)>, Json(t): Json<Target>) -> ApiResult<Json<Value>> {
+    if !valid_target_name(&target) {
+        return Err(err(StatusCode::BAD_REQUEST, "target names: 1-63 chars of [a-z0-9-_], no leading '-' and no '--'"));
+    }
+    if !["ssh", "http", "https"].contains(&t.kind.as_str()) {
+        return Err(err(StatusCode::BAD_REQUEST, "kind must be ssh, http or https"));
+    }
+    if !valid_host(&t.host) || t.port == 0 {
+        return Err(err(StatusCode::BAD_REQUEST, "host: a DNS name or IP address; port: 1-65535"));
+    }
+    type Row = (sqlx::types::Json<BTreeMap<String, String>>, sqlx::types::Json<BTreeMap<String, Value>>, Option<sqlx::types::Json<Vec<String>>>, Option<Value>);
+    let row: Option<Row> = sqlx::query_as("SELECT labels, services, allow_networks, targets->$2 FROM nodes WHERE name = $1")
+        .bind(&name)
+        .bind(&target)
+        .fetch_optional(&app.db)
+        .await?;
+    let (labels, services, nets, old) = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such node"))?;
+    user.require_for("nodes:write", &labels)?;
+    if services.contains_key(&target) {
+        return Err(err(StatusCode::CONFLICT, format!("{name} exposes a local service named {target:?}")));
+    }
+    let nets = match nets {
+        None => return Err(err(StatusCode::CONFLICT, format!("the agent on {name} predates network targets; update it first"))),
+        Some(n) if n.0.is_empty() => {
+            return Err(err(StatusCode::CONFLICT, format!("network targets are off on {name}: its agent has no allow_networks (install flag --allow-network)")))
+        }
+        Some(n) => n.0,
+    };
+    if let Ok(ip) = t.host.parse::<std::net::IpAddr>() {
+        if !in_networks(ip, &nets) {
+            return Err(err(StatusCode::BAD_REQUEST, format!("{} is outside {name}'s allow_networks ({})", t.host, nets.join(", "))));
+        }
+    }
+    sqlx::query("UPDATE nodes SET targets = targets || jsonb_build_object($2::text, $3::jsonb) WHERE name = $1")
+        .bind(&name)
+        .bind(&target)
+        .bind(sqlx::types::Json(&t))
+        .execute(&app.db)
+        .await?;
+    app.audit("node.target_set", "warn", Some(&user.username), json!({"node": name, "target": target, "from": old, "to": t})).await;
+    app.notify_change().await; // every replica pushes the new list to the agent
+    Ok(Json(json!({"node": name, "target": target, "kind": t.kind, "host": t.host, "port": t.port})))
+}
+
+/// Removes a network target; its grants are revoked, which ends live sessions to it.
+async fn delete_target(State(app): State<AppRef>, user: User, Path((name, target)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+    let labels: Option<sqlx::types::Json<BTreeMap<String, String>>> =
+        sqlx::query_scalar("SELECT labels FROM nodes WHERE name = $1").bind(&name).fetch_optional(&app.db).await?;
+    user.require_for("nodes:write", &labels.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such node"))?.0)?;
+    let mut tx = app.db.begin().await?;
+    let row: Option<(Uuid, Value)> =
+        sqlx::query_as("UPDATE nodes n SET targets = n.targets - $2 FROM nodes o WHERE n.id = o.id AND n.name = $1 AND o.targets ? $2 RETURNING n.id, o.targets->$2")
+            .bind(&name)
+            .bind(&target)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (id, old) = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such target"))?;
+    let revoked = sqlx::query("UPDATE grants SET status = 'revoked' WHERE node_id = $1 AND service = $2 AND status IN ('pending','approved')")
+        .bind(id)
+        .bind(&target)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    app.audit("node.target_removed", "warn", Some(&user.username), json!({"node": name, "target": target, "was": old, "grants_revoked": revoked})).await;
+    app.notify_change().await;
+    Ok(Json(json!({"node": name, "removed": target})))
+}
+
+/// Asks the agent for a new node SSH key. The agent reports the new public key (audited as
+/// node.ssh_key_rotated); devices must then be given the new key.
+async fn rotate_ssh_key(State(app): State<AppRef>, user: User, Path(name): Path<String>) -> ApiResult<Response> {
+    let row: Option<(Uuid, sqlx::types::Json<BTreeMap<String, String>>)> =
+        sqlx::query_as("SELECT id, labels FROM nodes WHERE name = $1").bind(&name).fetch_optional(&app.db).await?;
+    let (id, labels) = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such node"))?;
+    user.require_for("nodes:write", &labels.0)?;
+    let ctrl = match app.tunnels.lock().await.get(&id) {
+        Some(t) if t.targets => t.ctrl.clone(),
+        Some(_) => return Err(err(StatusCode::CONFLICT, format!("the agent on {name} predates node SSH keys; update it first"))),
+        None => return Err(err(StatusCode::CONFLICT, format!("{name} is not connected to this replica"))),
+    };
+    ctrl.send(Control::RotateSshKey).await.map_err(|_| err(StatusCode::CONFLICT, format!("{name} disconnected")))?;
+    app.audit("node.ssh_key_rotation_requested", "warn", Some(&user.username), json!({"node": name})).await;
+    Ok((StatusCode::ACCEPTED, Json(json!({"node": name, "rotating": true}))).into_response())
+}
+
+/// The node's own sshd, or one of its SSH network targets (a local service of the same name wins, as on the agent).
+pub async fn is_ssh(app: &App, node_id: Uuid, service: &str) -> Result<bool> {
+    if service == "ssh" {
+        return Ok(true);
+    }
+    let kind: Option<Option<bool>> = sqlx::query_scalar("SELECT NOT services ? $2 AND targets->$2->>'kind' = 'ssh' FROM nodes WHERE id = $1")
+        .bind(node_id)
+        .bind(service)
+        .fetch_optional(&app.db)
+        .await?;
+    Ok(kind.flatten().unwrap_or(false))
 }
 
 /// Join tokens not used yet and not expired; `id` is the token's SHA-256 (the token itself is never stored).
@@ -382,6 +499,7 @@ async fn create_grant(State(app): State<AppRef>, user: User, Json(b): Json<Grant
         service: &b.service,
         login: &login,
         emergency: b.emergency,
+        ssh: is_ssh(&app, node_id, &b.service).await?,
     };
     let decision = policy::evaluate(&rules, &req);
     let base = json!({"node": b.node, "login": login, "service": b.service, "reason": reason});
@@ -712,7 +830,7 @@ pub async fn usable_grant(app: &App, user: &User, id: Uuid) -> ApiResult<GrantRo
         "approved" => return Err(err(StatusCode::FORBIDDEN, "grant expired")),
         s => return Err(err(StatusCode::FORBIDDEN, format!("grant is {s}"))),
     }
-    if g.service != "ssh" {
+    if !is_ssh(app, g.node_id, &g.service).await? {
         return Err(err(StatusCode::BAD_REQUEST, "not an ssh grant"));
     }
     // policy may have changed since the grant was issued
@@ -721,9 +839,10 @@ pub async fn usable_grant(app: &App, user: &User, id: Uuid) -> ApiResult<GrantRo
         username: &user.username,
         groups: &user.groups,
         node_labels: &g.node_labels,
-        service: "ssh",
+        service: &g.service,
         login: &g.login,
         emergency: g.emergency,
+        ssh: true,
     };
     if let Decision::Deny(why) = policy::evaluate(&rules, &preq) {
         return Err(err(StatusCode::FORBIDDEN, why));

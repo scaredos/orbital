@@ -155,8 +155,8 @@ curl -fsSL 'https://orbital.example.com:8443/dl/join_...?arch='$(uname -m) -o or
 ```
 
 Run it on the host within the hour; the token is single use. The downloaded binary already carries the
-orchestrator addresses, the CA fingerprint and the token. The installer asks for a node name, labels
-and which listening ports to expose, then:
+orchestrator addresses, the CA fingerprint and the token. The installer asks for a node name, labels,
+which listening ports to expose and which networks network targets may point into, then:
 
 - enrolls and stores a 30-day client certificate, renewed automatically,
 - creates an unprivileged `orbital` user and installs `/opt/orbital/orbital-agent`,
@@ -166,7 +166,7 @@ and which listening ports to expose, then:
 For unattended installs every prompt has a flag:
 
 ```bash
-sudo ./orbital-agent install -y --name db-prod-02 --label env=prod --label team=data --expose ssh=22
+sudo ./orbital-agent install -y --name db-prod-02 --label env=prod --label team=data --expose ssh=22   --allow-network 10.0.0.0/24
 ```
 
 | Flag | Meaning |
@@ -175,12 +175,39 @@ sudo ./orbital-agent install -y --name db-prod-02 --label env=prod --label team=
 | `--name <name>` | Node name (default: the hostname) |
 | `--label k=v` | Node label, repeatable. Labels pinned on the join token win |
 | `--expose name=port` | Service to expose, repeatable (default with `-y`: `ssh=22`). Names are stored lowercase; policy rules match them exactly, and SSH access needs the service named `ssh` |
+| `--allow-network <cidr>` | Network that network targets may point into, repeatable (`10.0.0.0/24`, `fd00::/8`, or one address). None = network targets off |
 | `--no-service` | Do not install the systemd unit |
 | `--no-sshd` | Do not touch sshd's configuration |
 | `--config-dir`, `--state-dir` | Default `/etc/orbital` and `/var/lib/orbital` |
 
-The agent only ever forwards to the ports chosen here, and verifies an orchestrator-signed grant on
-every stream.
+The agent only ever forwards to the ports chosen here and to network targets inside the networks
+allowed here, and verifies an orchestrator-signed grant on every stream.
+
+### Network targets
+
+Network targets are devices the node can reach on its network (switches, BMCs, appliances) that admins
+add per node in the portal. The orchestrator pushes the list to the agent, but the agent decides what
+it dials: `allow_networks` in `/etc/orbital/config.toml`, set by `--allow-network`, is authoritative. The
+agent resolves a target's host name, and dials only an address inside one of those networks; anything
+else is refused and logged in `/var/lib/orbital/access.log`. A local service of the same name always
+wins over a pushed target. So a compromised orchestrator can reach what the node was set up to reach,
+never arbitrary hosts. With no `allow_networks` the feature is off.
+
+To change the networks later, edit the list and restart the agent:
+
+```toml
+allow_networks = ["10.0.0.0/24", "192.168.10.9"]
+```
+
+```bash
+sudo systemctl restart orbital-agent
+```
+
+Each node also holds a **node SSH key**, which SSH network targets accept instead of the Orbital SSH CA.
+The agent generates it on first start in `/etc/orbital/ssh_target_key` (readable only by the `orbital`
+user) and reports only the public half. The orchestrator relay asks the agent to sign each login to an
+SSH target, with a grant for that target; the agent signs nothing but an SSH login request for its own
+key. The portal shows the public key and rotates it.
 
 To take a node out: `orbital node rm <name>` revokes its certificate and outstanding grants, and
 `sudo /opt/orbital/orbital-agent uninstall` on the host removes the agent, its service, its
@@ -193,4 +220,5 @@ at startup. Then update the agents from the orchestrator: `orbital node update -
 portal's Agent updates page) rolls the new bundled agent out in stages, and nodes labelled with
 `ORBITAL_AUTO_UPDATE_LABELS` update themselves in the configured window. See
 [`deploy/README.md`](../deploy/README.md#agent-updates). Agents installed before remote updates existed
-must be reinstalled once.
+must be reinstalled once. Agents from before network targets show up without `allow_networks`; after
+updating them, add `allow_networks` to their `config.toml` (as above) to use network targets.

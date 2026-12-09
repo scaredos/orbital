@@ -36,7 +36,10 @@ echo "== enroll node"
 cmd=$(as alice orbital node add 2>/dev/null)
 dl=$(printf '%s' "$cmd" | grep -o "https://[^'?]*/dl/[^'?]*" | head -1)
 [ -n "$dl" ] || fail "no download url in: $cmd"
-$DC exec -T host sh -c "curl -fsS --cacert /ca.pem \"$dl?arch=\$(uname -m)\" -o /tmp/orbital-agent && chmod +x /tmp/orbital-agent && /tmp/orbital-agent install -y --name test --label env=dev --expose ssh=22 --expose web=8080 --expose tlsweb=8444" \
+dev_ip=$($DC exec -T host getent hosts device | awk '{print $1}')
+[ -n "$dev_ip" ] || fail "cannot resolve the device container"
+# network targets may point at the device only
+$DC exec -T host sh -c "curl -fsS --cacert /ca.pem \"$dl?arch=\$(uname -m)\" -o /tmp/orbital-agent && chmod +x /tmp/orbital-agent && /tmp/orbital-agent install -y --name test --label env=dev --expose ssh=22 --expose web=8080 --expose tlsweb=8444 --allow-network $dev_ip/32" \
   || fail "agent install"
 $DC exec -d host runuser -u orbital -- /opt/orbital/orbital-agent run
 online() { as alice orbital ls | grep -E '^test +online'; }
@@ -208,6 +211,66 @@ as alice orbital policy /e2e/policy.json >/dev/null || fail "restore policy"
 [ "$code" = 403 ] || fail "app request after the rule was removed returned $code"
 $DC exec -T client grep -q 'access revoked' /tmp/revoked.out || fail "403 without a reason: $($DC exec -T client cat /tmp/revoked.out)"
 pass "live revocation: the next app request after the policy change got 403"
+
+echo "== network targets (devices behind the node)"
+# tgt <method> <target> [json]: manage node test's targets as alice; prints the status, body in the client's /tmp/tgt.out
+tgt() { pc alice -o /tmp/tgt.out -w '%{http_code}' -X "$1" -H "x-orbital-csrf: $csrf_alice" -H 'content-type: application/json' ${3:+-d "$3"} "$ORCH/v1/nodes/test/targets/$2"; }
+tbody() { $DC exec -T client cat /tmp/tgt.out; }
+$DC exec -d -e BIND=0.0.0.0 device python3 /e2e/app.py 8080
+[ "$(tgt PUT switch '{"kind":"ssh","host":"device","port":22}')" = 200 ] || fail "add ssh target: $(tbody)"
+[ "$(tgt PUT devweb "{\"kind\":\"http\",\"host\":\"$dev_ip\",\"port\":8080}")" = 200 ] || fail "add http target: $(tbody)"
+[ "$(tgt PUT pg '{"kind":"http","host":"postgres","port":5432}')" = 200 ] || fail "add a target by name: $(tbody)"
+[ "$(tgt PUT outside '{"kind":"http","host":"10.255.0.1","port":80}')" = 400 ] && tbody | grep -q allow_networks || fail "address outside allow_networks accepted: $(tbody)"
+[ "$(tgt PUT web '{"kind":"http","host":"device","port":80}')" = 409 ] || fail "target shadowing a local service accepted"
+pass "targets added over the API; an address outside the node's allow_networks and a name clash are refused"
+
+key=$(pc alice "$ORCH/v1/nodes/test" | jq "d['ssh_key']")
+printf '%s' "$key" | grep -q '^ssh-ed25519 ' || fail "node has no SSH key: $key"
+$DC exec -T host test -s /etc/orbital/ssh_target_key || fail "node key file missing on the node"
+install_key() { $DC exec -T device sh -c "mkdir -p /home/alice/.ssh && echo 'restrict,pty $1' > /home/alice/.ssh/authorized_keys && chown -R alice /home/alice/.ssh && chmod 700 /home/alice/.ssh && chmod 600 /home/alice/.ssh/authorized_keys"; }
+install_key "$key"
+viatarget() { as alice orbital ssh alice@switch--test --reason "network target e2e" -- hostname 2>/tmp/tgt-ssh.err; }
+out=$(retry 10 viatarget) || fail "ssh to the target: $(cat /tmp/tgt-ssh.err)"
+[ "$(echo "$out" | tr -d '\r')" = device ] || fail "ssh switch--test reached: $out"
+as alice orbital audit --kind session.started --limit 5 | grep -q '"service": "switch"' || fail "no session.started audit event for the target"
+sleep 1
+tsid=$(as alice orbital sessions | jq "next(s['id'] for s in d if s['service'] == 'switch')") || fail "no session row for the target"
+{ $DC exec -T orchestrator cat "/var/lib/orbital/recordings/$tsid.cast" 2>/dev/null || $DC exec -T orchestrator2 cat "/var/lib/orbital/recordings/$tsid.cast"; } | grep -q device \
+  || fail "target session not recorded"
+pass "orbital ssh alice@switch--test reached the device with the node key (signed on the agent), recorded and audited"
+
+DEVAPP=https://devweb.apps.orbital.test:8443
+json alice "$csrf_alice" /v1/grants '{"node":"test","service":"devweb","reason":"device web e2e"}' | grep -q '"status":"approved"' || fail "devweb grant"
+url=$(json alice "$csrf_alice" /v1/apps/open '{"app":"devweb"}' | jq 'd["url"]') || fail "no handoff url for devweb"
+ac alice -o /dev/null "$url" || fail "devweb handoff"
+echo=$(ac alice "$DEVAPP/echo?from=target") || fail "devweb request"
+printf '%s' "$echo" | grep -q '"x-orbital-user": "alice"' || fail "HTTP target: $echo"
+sleep 1
+pc carol "$ORCH/v1/audit?kind=http.request&limit=20" | jq "next(e for e in d if e['data']['app'].startswith('devweb.') and e['data']['status'] == 200)" >/dev/null \
+  || fail "no http.request audit row for the HTTP target"
+pass "HTTP target reached through the app proxy, request audited"
+
+json alice "$csrf_alice" /v1/grants '{"node":"test","service":"pg","reason":"outside e2e"}' | grep -q '"status":"approved"' || fail "pg grant"
+url=$(json alice "$csrf_alice" /v1/apps/open '{"app":"pg"}' | jq 'd["url"]') || fail "no handoff url for pg"
+ac alice -o /dev/null "$url" || fail "pg handoff"
+code=$(ac alice -o /tmp/pg.out -w '%{http_code}' "https://pg.apps.orbital.test:8443/")
+[ "$code" = 502 ] && $DC exec -T client grep -q "allow_networks" /tmp/pg.out || fail "agent dialed a target outside allow_networks: $code $($DC exec -T client cat /tmp/pg.out)"
+pass "the agent refused a target that resolves outside its allow_networks"
+
+[ "$(pc alice -o /dev/null -w '%{http_code}' -X POST -H "x-orbital-csrf: $csrf_alice" "$ORCH/v1/nodes/test/ssh-key/rotate")" = 202 ] || fail "rotate node key"
+rotated() { [ "$(pc alice "$ORCH/v1/nodes/test" | jq "d['ssh_key']")" != "$key" ]; }
+retry 10 rotated || fail "node key did not change"
+as alice orbital audit --kind node.ssh_key_rotated --limit 1 | grep -q '"node": "test"' || fail "no node.ssh_key_rotated audit event"
+if as alice orbital ssh alice@switch--test --reason "old key" -- true 2>/dev/null; then fail "device accepted the old key after rotation"; fi
+install_key "$(pc alice "$ORCH/v1/nodes/test" | jq "d['ssh_key']")"
+out=$(as alice orbital ssh alice@switch--test --reason "new key" -- hostname) && [ "$(echo "$out" | tr -d '\r')" = device ] || fail "ssh with the rotated key"
+pass "node key rotated on the agent: the old key stops working, the new one works"
+
+[ "$(tgt DELETE pg)" = 200 ] || fail "remove target: $(tbody)"
+[ "$(tgt DELETE pg)" = 404 ] || fail "removed target still there"
+pc carol "$ORCH/v1/audit?kind=node.target&limit=20" | grep -q '"kind":"node.target_removed"' || fail "no node.target_removed audit event"
+pc carol "$ORCH/v1/audit?kind=node.target&limit=20" | grep -q '"kind":"node.target_set"' || fail "no node.target_set audit event"
+pass "target removed; target changes audited"
 
 echo "== sftp audit via orbital setup"
 as alice sh -c 'HOME=/root orbital setup >/dev/null; printf "put /etc/os-release /tmp/uploaded.txt\nget /etc/hostname /tmp/got\n" > /tmp/batch'

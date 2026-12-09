@@ -5,6 +5,7 @@ import { api, can, MeProvider, SearchCtx, setCsrf, usePoll, type Approval, type 
 import { Backdrop, Icon, initials, Logo } from './ui';
 import { Nodes } from './views/Nodes';
 import { AddNode } from './views/AddNode';
+import { NodeTargets } from './views/NodeTargets';
 import { OpenApp, Request } from './views/Request';
 import { Approvals } from './views/Approvals';
 import { Audit } from './views/Audit';
@@ -49,10 +50,11 @@ function Shell({ me }: { me: Me }) {
     ['roles', 'roles', 'Roles', can(me, 'rbac:write')],
     ['terminal', 'terminal', 'Terminal', true],
   ];
-  const current = view === 'live' ? 'audit' : view === 'app' ? 'request' : view;
+  const current = view === 'live' ? 'audit' : view === 'app' ? 'request' : view === 'node' ? 'nodes' : view;
   const screens: Record<string, React.ReactNode> = {
     nodes: <Nodes />,
     'add-node': <AddNode />,
+    node: <NodeTargets name={arg} />,
     updates: <Updates />,
     request: <Request node={arg} service={arg2} />,
     app: <OpenApp label={arg} />,

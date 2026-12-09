@@ -7,12 +7,12 @@ You need Docker with Compose v2 and a bash shell. On Windows use Git Bash and ru
 `export MSYS_NO_PATHCONV=1` first, so paths such as `/ca.pem` reach the containers unchanged.
 
 The stack in [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) runs two orchestrator replicas,
-Postgres, Keycloak as the identity provider, a Debian `host` to protect and a `client` container with
-OpenSSH and the `orbital` CLI. It publishes no ports: every command below runs inside a container.
+Postgres, Keycloak as the identity provider, a Debian `host` to protect, a `device` the end-to-end test
+reaches as a network target behind the host, and a `client` container with OpenSSH and the `orbital` CLI. It publishes no ports: every command below runs inside a container.
 
 > To watch every feature run unattended instead, use `deploy/e2e.sh`. It starts the same stack, signs
-> in three Keycloak users and checks SSO, approvals, the portal, live view, SFTP audit, failover and
-> revocation. This walkthrough uses the local break-glass admin so that no browser is needed.
+> in three Keycloak users and checks SSO, approvals, the portal, live view, network targets, SFTP audit,
+> failover and revocation. This walkthrough uses the local break-glass admin so that no browser is needed.
 
 ## 1. Start the stack
 

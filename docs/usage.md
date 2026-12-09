@@ -21,17 +21,18 @@ in again by itself.
 ## Connecting
 
 ```bash
-orbital ls                                  # nodes you can see: name, online/offline/stale, labels, services
+orbital ls                                  # nodes you can see: name, online/offline/stale, labels, services, targets
 orbital ssh web-01                          # log in as your own username
 orbital ssh deploy@web-01                   # or as another login your rules allow
 orbital ssh deploy@web-01 -- systemctl status app
+orbital ssh admin@switch1--web-01           # SSH network target "switch1" behind node web-01
 ```
 
 Every connection needs a reason. The CLI asks for it, or takes `--reason "..."` / `ORBITAL_REASON`.
 What happens next depends on the rule that matches:
 
 - **Allowed**: you are connected. The grant lasts for the rule's time limit and is reused for further
-  connections to the same `login@node` until it expires.
+  connections to the same `login@node` (or `login@target--node`) until it expires.
 - **Needs approval**: the CLI waits, up to 30 minutes, until an approver decides.
 - **Denied**: the CLI says why (no matching rule, login not allowed, ...).
 
@@ -44,6 +45,7 @@ revoked, or you lose the group that allowed them.
 orbital setup            # once: adds a `Host *.orbital` block to ~/.ssh/config
 ssh deploy@web-01.orbital
 scp build.tar.gz deploy@web-01.orbital:/srv/
+ssh admin@switch1--web-01.orbital         # a network target behind web-01
 ```
 
 Anything that uses OpenSSH now works through Orbital, including VS Code Remote-SSH. A terminal prompt
@@ -84,7 +86,8 @@ orbital audit --kind session.          # filter by kind prefix
 Recordings are replayed in the portal's Audit page, and live sessions can be watched there read-only;
 the user is shown who is watching. Audit event kinds include `user.login`, `grant.requested`,
 `grant.approved`, `grant.denied`, `grant.emergency`, `session.started`, `session.ended`,
-`session.killed`, `policy.updated`, `node.enrolled`, `node.removed`, `device.revoked`,
+`session.killed`, `policy.updated`, `node.enrolled`, `node.removed`, `node.target_set`,
+`node.target_removed`, `node.ssh_key_rotation_requested`, `node.ssh_key_rotated`, `device.revoked`,
 `auth.breakglass` and `recording.viewed`.
 
 ## Administration
@@ -116,6 +119,26 @@ orbital node rollouts --cancel <id>
 `nodes:update` for. Updates need a fresh sign-in. How rollouts are staged and rolled back:
 [`deploy/README.md`](../deploy/README.md#agent-updates).
 
+### Network targets
+
+A node can also expose devices on its network that cannot run an agent: a switch at `10.0.0.5:22`, a
+BMC at `10.0.0.9:443`. They are managed per node on the portal's **Nodes → Targets** page (or the
+[API](openapi.yaml), `PUT`/`DELETE /v1/nodes/{name}/targets/{target}`), with `nodes:write` on the node.
+Each target has a name, a kind (`ssh`, `http` or `https`) and a `host:port`. The name works like a
+service name everywhere: in policy `services`, in grants, in `orbital ssh login@<target>--<node>`, and
+as `https://<target>.<apps domain>` for web targets (`https`: the proxy speaks TLS to the device and
+does not verify its certificate).
+
+The node only dials targets inside the networks it was installed with (`--allow-network`, see
+[installation](installation.md#network-targets)); the portal shows them, and refuses addresses outside.
+Removing a target revokes its grants and ends its sessions.
+
+SSH targets don't trust the Orbital SSH CA. They accept the **node SSH key** instead, shown on the
+Targets page with a copy button and an `authorized_keys` line: add it to the login's
+`~/.ssh/authorized_keys` on each device. The key is generated on the node and never leaves it; the
+agent signs each login for the relay. **Rotate key** replaces it (the old key stops working at once),
+after which the new key must be installed on the devices.
+
 ### Devices and users
 
 ```bash
@@ -140,13 +163,13 @@ through the API rather than CLI commands; see
 ## The portal
 
 Open the orchestrator's URL in a browser and sign in with SSO. It offers everything above plus a
-browser SSH terminal: nodes and add-node, agent updates, access requests, the approval queue, audit with session
+browser SSH terminal: nodes, their network targets and node SSH keys, add-node, agent updates, access requests, the approval queue, audit with session
 replay, live view, the policy editor and roles. Browser sessions go through the same relay as
 `orbital ssh`, so they are approved, recorded and revocable in the same way.
 
 When the orchestrator has `ORBITAL_APPS_DOMAIN` set, a node's web services open in the browser at
 `https://<service>.<apps domain>` (or `<service>--<node>.<apps domain>` when several nodes expose the
-same name). The first visit sends you to the portal to give a reason, and approval rules apply as for
+same name); web network targets open the same way. The first visit sends you to the portal to give a reason, and approval rules apply as for
 SSH. Every request is logged.
 
 ## Environment variables

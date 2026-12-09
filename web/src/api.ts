@@ -9,7 +9,20 @@ export type Node = {
   name: string; labels: Record<string, string>; services: Record<string, number>;
   last_seen: string | null; version: string | null; cert_expires_at: string; online: boolean; stale: boolean;
   arch: string | null; update_available: boolean;
+  /** network targets on the node's network */
+  targets: Record<string, Target>;
+  /** CIDRs the agent lets targets point into; null = agent predates network targets */
+  allow_networks: string[] | null;
+  /** node SSH key (OpenSSH public key) that SSH targets accept */
+  ssh_key: string | null;
 };
+/** "login@node", or "login@target--node" for a network target (what `orbital ssh` takes). */
+export const dest = (x: { login: string; node_name: string; service?: string | null }) =>
+  `${x.login}@${x.service && x.service !== 'ssh' ? `${x.service}--` : ''}${x.node_name}`;
+export type Target = { kind: 'ssh' | 'http' | 'https'; host: string; port: number };
+/** The node's own sshd or an SSH network target (a local service of the same name wins). */
+export const isSsh = (n: Node | undefined, service: string) =>
+  service === 'ssh' || (!!n && !(service in n.services) && n.targets?.[service]?.kind === 'ssh');
 export type NodeUpdate = {
   node: string; wave: number; from_version: string | null; to_version: string;
   status: 'queued' | 'sent' | 'succeeded' | 'failed' | 'skipped'; sent_at: string | null; finished_at: string | null; error: string | null;

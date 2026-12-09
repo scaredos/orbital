@@ -80,7 +80,11 @@ async fn resolve(app: &App, label: &str) -> ApiResult<(Uuid, String, BTreeMap<St
         None => (label, None),
     };
     let rows: Vec<(Uuid, String, sqlx::types::Json<BTreeMap<String, String>>)> =
-        sqlx::query_as("SELECT id, name, labels FROM nodes WHERE services ? $1 AND ($2::text IS NULL OR name = $2) ORDER BY name")
+        // SSH targets are reached over SSH, never as a web app
+        sqlx::query_as(
+            "SELECT id, name, labels FROM nodes WHERE (services ? $1 OR (targets ? $1 AND targets->$1->>'kind' <> 'ssh'))
+               AND ($2::text IS NULL OR name = $2) ORDER BY name",
+        )
             .bind(service)
             .bind(node)
             .fetch_all(&app.db)
@@ -94,7 +98,7 @@ async fn resolve(app: &App, label: &str) -> ApiResult<(Uuid, String, BTreeMap<St
 
 fn check_policy(rules: &[policy::Rule], username: &str, groups: &[String], labels: &BTreeMap<String, String>, g: (&str, &str, bool)) -> Result<(), String> {
     let (service, login, emergency) = g;
-    let req = policy::Request { username, groups, node_labels: labels, service, login, emergency };
+    let req = policy::Request { username, groups, node_labels: labels, service, login, emergency, ssh: false };
     match policy::evaluate(rules, &req) {
         policy::Decision::Deny(why) => Err(why),
         _ => Ok(()),
@@ -176,12 +180,15 @@ struct Ctx {
     groups: Vec<String>,
     disabled: bool,
     kill_requested: Option<String>,
+    /// the network target's kind and address, when the service is one
+    target: Option<sqlx::types::Json<orbital_proto::Target>>,
 }
 
 async fn lookup(app: &App, token: &str, host: &str) -> ApiResult<Option<Ctx>> {
     Ok(sqlx::query_as(
         "SELECT t.session_id, g.id AS grant_id, g.status, g.service, g.login, g.emergency, n.id AS node_id, n.name AS node_name,
-                n.labels, u.id AS user_id, u.username, u.sub, u.email, u.groups, u.disabled, s.kill_requested
+                n.labels, u.id AS user_id, u.username, u.sub, u.email, u.groups, u.disabled, s.kill_requested,
+                CASE WHEN n.services ? g.service THEN NULL ELSE n.targets->g.service END AS target
          FROM app_tokens t JOIN sessions s ON s.id = t.session_id JOIN grants g ON g.id = t.grant_id
          JOIN users u ON u.id = g.user_id JOIN nodes n ON n.id = g.node_id
          WHERE t.token_hash = $1 AND t.kind = 'cookie' AND t.host = $2 AND t.expires_at > now() AND s.ended_at IS NULL",
@@ -376,11 +383,12 @@ where
     Ok(send.send_request(req).await?)
 }
 
-/// TLS to an HTTPS upstream (e.g. Proxmox on :8006). The hop runs inside the agent's mTLS tunnel to the
-/// node's own localhost, where such services almost always carry a self-signed certificate, so the
-/// certificate is not verified; signatures still are, so the session keys are the upstream's.
-// ponytail: no verification of the upstream cert; add a per-service CA/fingerprint pin if a node's
-// localhost can't be trusted.
+/// TLS to an HTTPS upstream (e.g. Proxmox on :8006, a BMC on a network target). The hop runs inside the
+/// agent's mTLS tunnel to the node's localhost or a device on its network, which almost always carry a
+/// self-signed certificate, so the certificate is not verified; signatures still are, so the session keys
+/// are the upstream's.
+// ponytail: no verification of the upstream cert; add a per-service CA/fingerprint pin if the node's
+// network can't be trusted.
 fn upstream_tls() -> Arc<rustls::ClientConfig> {
     static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
@@ -455,8 +463,10 @@ async fn proxy(app: &AppRef, ctx: Ctx, host: String, mut req: Request, log: Requ
     let upstream = async {
         let stream = tunnel::open_stream(app, ctx.node_id, claims).await?;
         let req = Request::from_parts(parts, body);
-        if app.cfg.apps_tls_upstreams.iter().any(|s| s.eq_ignore_ascii_case(&ctx.service)) {
-            let tls = tokio_rustls::TlsConnector::from(upstream_tls()).connect(ServerName::try_from("localhost")?, stream).await?;
+        let target = ctx.target.as_ref().map(|t| &t.0);
+        if target.is_some_and(|t| t.kind == "https") || app.cfg.apps_tls_upstreams.iter().any(|s| s.eq_ignore_ascii_case(&ctx.service)) {
+            let name = ServerName::try_from(target.map_or("localhost", |t| t.host.as_str()).to_string())?;
+            let tls = tokio_rustls::TlsConnector::from(upstream_tls()).connect(name, stream).await?;
             send_upstream(tls, req).await
         } else {
             send_upstream(stream, req).await

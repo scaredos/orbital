@@ -68,7 +68,7 @@ export function AddNode() {
               <div className="codebox mono"><CopyButton text={cmd} />{cmd}</div>
               <p className="hint">Or download <a href={dl}>orbital-agent-{arch}</a> directly. The token is single use and expires at {new Date(join.at + join.expires_in * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.</p>
               <details className="mt-2"><summary className="small cursor-pointer">Non-interactive (Ansible / cloud-init)</summary>
-                <div className="codebox mono mt-2">sudo ./orbital-agent install -y --name {'<name>'}{labelFlags} \{'\n'}  --expose ssh=22</div>
+                <div className="codebox mono mt-2">sudo ./orbital-agent install -y --name {'<name>'}{labelFlags} \{'\n'}  --expose ssh=22 \{'\n'}  --allow-network 10.0.0.0/24</div>
               </details>
             </>
           )}
@@ -82,6 +82,7 @@ export function AddNode() {
             ? Expose services  <span style={{ color: '#6b739a' }}>found listening:</span>{'\n'}
             {'  '}<span style={{ color: '#34d399' }}>◉</span> 22    sshd       → ssh{'\n'}
             {'  '}◯ 9100  node_exp{'\n'}
+            ? Networks for network targets <span style={{ color: '#6b739a' }}>10.0.0.0/24</span>{'\n'}
             ? Trust Orbital SSH CA in sshd? <span style={{ color: '#34d399' }}>Yes</span>{'\n'}
             ? Install systemd service? <span style={{ color: '#34d399' }}>Yes</span>{'\n'}
             <span style={{ color: '#34d399' }}>✓</span> enrolled · cert valid 30d · tunnel up

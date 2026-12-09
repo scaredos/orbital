@@ -36,6 +36,10 @@ pub struct InstallArgs {
     /// Service to expose, name=port (repeatable), e.g. ssh=22
     #[arg(long = "expose")]
     expose: Vec<String>,
+    /// Network (CIDR, or one address) the orchestrator may point network targets into (repeatable),
+    /// e.g. 10.0.0.0/24. None = network targets off.
+    #[arg(long = "allow-network")]
+    allow_networks: Vec<String>,
     /// Don't install the systemd unit
     #[arg(long)]
     no_service: bool,
@@ -159,6 +163,17 @@ pub async fn install(a: InstallArgs) -> Result<()> {
             labels.insert(k, v);
         }
     }
+    let mut allow_networks = a.allow_networks.clone();
+    if allow_networks.is_empty() && interactive {
+        let s: String = Input::new()
+            .with_prompt("Networks this node may reach for network targets (CIDR, comma separated; empty = none)")
+            .allow_empty(true)
+            .interact_text()?;
+        allow_networks = s.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+    }
+    for n in &allow_networks {
+        orbital_proto::parse_cidr(n).with_context(|| format!("--allow-network {n:?}: expected a CIDR like 10.0.0.0/24"))?;
+    }
     let mut services = BTreeMap::new();
     for e in &a.expose {
         let (n, p) = kv(e)?;
@@ -231,6 +246,7 @@ pub async fn install(a: InstallArgs) -> Result<()> {
         cert_not_after: not_after,
         state_dir: a.state_dir.clone(),
         key_alg: trailer.key_alg.clone(),
+        allow_networks,
     }
     .save(dir)?;
 

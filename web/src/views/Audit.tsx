@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api, can, clock, useMe, usePoll, type AuditEvent, type Session } from '../api';
+import { api, can, clock, dest, useMe, usePoll, type AuditEvent, type Session } from '../api';
 import { Seg } from '../ui';
 import { Replay } from './Terminal';
 
@@ -51,7 +51,7 @@ export function Audit({ session: selected }: { session?: string }) {
                       <td><b>{s.username}</b></td>
                       <td className="whitespace-nowrap">
                         <span className={`chip ${s.emergency ? 'bad' : 'acc'}`}>{s.files.length ? 'sftp' : s.protocol === 'ssh-web' ? 'browser' : s.protocol}</span>{' '}
-                        {s.protocol === 'https' ? <>{s.service} on {s.node_name}</> : <>{s.login}@{s.node_name}</>}
+                        {s.protocol === 'https' ? <>{s.service} on {s.node_name}</> : <>{dest(s)}</>}
                       </td>
                       <td className="small">{s.reason ?? ''}</td>
                       <td onClick={e => e.stopPropagation()}>

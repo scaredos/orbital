@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ago, api, stepUp, useMe, usePoll, type Grant, type Node } from '../api';
+import { ago, api, isSsh, stepUp, useMe, usePoll, type Grant, type Node } from '../api';
 import { Callout, Toggle } from '../ui';
 
 const DRAFT = 'orbital-request-draft';
@@ -41,7 +41,11 @@ export function Request({ node: preset, service: presetSvc, app }: { node?: stri
   const target = online.find(n => n.name === d.node);
   useEffect(() => { if (!d.node && online[0]) setD(x => ({ ...x, node: online[0].name })); }, [online, d.node]);
   // never send a service the dropdown isn't showing: fall back to ssh, else the node's first service
-  const svcs = Object.keys(target?.services ?? { ssh: 22 });
+  const options: [string, string][] = target
+    ? [...Object.entries(target.services).map(([s, p]): [string, string] => [s, `${s} :${p}`]),
+       ...Object.entries(target.targets ?? {}).filter(([s]) => !(s in target.services)).map(([s, t]): [string, string] => [s, `${s} → ${t.host}:${t.port}`])]
+    : [['ssh', 'ssh :22']];
+  const svcs = options.map(o => o[0]);
   const service = svcs.includes(d.service) ? d.service : svcs.includes('ssh') ? 'ssh' : svcs[0] ?? 'ssh';
 
   // pending grant: poll until someone decides
@@ -52,9 +56,10 @@ export function Request({ node: preset, service: presetSvc, app }: { node?: stri
   }, [grant]);
 
   const set = (p: Partial<Draft>) => setD(x => ({ ...x, ...p }));
-  const ssh = service === 'ssh';
+  const ssh = isSsh(target, service);
+  const grantSsh = (g: Grant) => isSsh(nodes?.find(n => n.name === g.node_name), g.service);
   const go = (g: Grant) => {
-    if (g.service === 'ssh') location.hash = `terminal/${g.id}`;
+    if (grantSsh(g)) location.hash = `terminal/${g.id}`;
     else openApp(app ?? `${g.service}--${g.node_name}`).catch(x => setError((x as Error).message));
   };
 
@@ -91,7 +96,7 @@ export function Request({ node: preset, service: presetSvc, app }: { node?: stri
               </select></div>
             <div className="field"><label className="f" htmlFor="r-svc">Service</label>
               <select id="r-svc" className="input" disabled={!!app} value={service} onChange={e => { set({ service: e.target.value }); setError(''); }}>
-                {Object.entries(target?.services ?? { ssh: 22 }).map(([s, p]) => <option key={s} value={s}>{s} :{p}</option>)}
+                {options.map(([s, t]) => <option key={s} value={s}>{t}</option>)}
               </select>
               {!ssh && <div className="hint">{me.apps_domain
                 ? <>Web apps open at <span className="mono">https://{service}.{me.apps_domain}</span></>
@@ -112,18 +117,18 @@ export function Request({ node: preset, service: presetSvc, app }: { node?: stri
           {d.emergency && <div className="field"><Callout kind="bad"><b>Emergency access.</b> {me.fresh ? 'Security gets paged and the session is marked for review.' : "You'll be asked to re-authenticate with SSO first. Security gets paged and the session is marked for review."}</Callout></div>}
           {error && <div className="field"><Callout kind="bad">{error}</Callout></div>}
           {grant?.status === 'pending' && <div className="field" role="status"><Callout kind="warn">Waiting for an approver. Rule requires approval; this page updates when someone decides.</Callout></div>}
-          {grant && usable(grant) && <div className="field"><Callout kind="ok">Approved until {new Date(grant.expires_at!).toLocaleTimeString()}. <a href="#" onClick={e => { e.preventDefault(); go(grant); }}>{grant.service === 'ssh' ? 'Open terminal' : 'Open app'}</a></Callout></div>}
+          {grant && usable(grant) && <div className="field"><Callout kind="ok">Approved until {new Date(grant.expires_at!).toLocaleTimeString()}. <a href="#" onClick={e => { e.preventDefault(); go(grant); }}>{grantSsh(grant) ? 'Open terminal' : 'Open app'}</a></Callout></div>}
           {grant && (grant.status === 'denied' || grant.status === 'revoked') && <div className="field"><Callout kind="bad">Request {grant.status}.</Callout></div>}
           <div className="row">
             <button className={`btn ${d.emergency ? 'danger solid' : 'primary'}`} disabled={busy || reasonLen < 10 || !d.node}>
               {d.emergency ? (me.fresh ? 'Break glass & connect' : 'Re-authenticate & break glass') : 'Request access'}
             </button>
-            <span className="small">{ssh ? 'Recorded session · SSH CA cert valid 5 min' : 'Every request is logged · identity passed to the app as a signed JWT'}</span>
+            <span className="small">{ssh ? (service === 'ssh' ? 'Recorded session · SSH CA cert valid 5 min' : 'Recorded session · signed in with the node SSH key') : 'Every request is logged · identity passed to the app as a signed JWT'}</span>
           </div>
         </form>
         <div className="card pad rise" style={{ '--i': 2 } as React.CSSProperties}>
           <label className="f">Or from your terminal</label>
-          <div className="codebox mono">$ ssh {d.login || me.username}@{d.node || 'node'}.orbital{'\n'}
+          <div className="codebox mono">$ ssh {d.login || me.username}@{ssh && service !== 'ssh' ? `${service}--` : ''}{d.node || 'node'}.orbital{'\n'}
             <span style={{ color: '#6b739a' }}>orbital: reason for access?</span> {d.reason.slice(0, 40) || 'INC-2291 replication lag'}{'\n'}
             <span style={{ color: '#34d399' }}>orbital: grant approved</span>
           </div>
@@ -139,7 +144,7 @@ export function Request({ node: preset, service: presetSvc, app }: { node?: stri
                   <span className={`chip ${usable(g) ? 'ok' : g.status === 'pending' ? 'warn' : g.status === 'approved' ? '' : 'bad'}`}>{usable(g) ? 'active' : g.status === 'approved' ? 'expired' : g.status}</span>
                   {g.emergency && <> <span className="chip bad">break-glass</span></>}
                   <div className="small">"{g.reason}"</div>
-                  {usable(g) && (g.service === 'ssh' || me.apps_domain) && <a className="small" href="#" onClick={e => { e.preventDefault(); go(g); }}>{g.service === 'ssh' ? 'Open terminal' : 'Open app'}</a>}
+                  {usable(g) && (grantSsh(g) || me.apps_domain) && <a className="small" href="#" onClick={e => { e.preventDefault(); go(g); }}>{grantSsh(g) ? 'Open terminal' : 'Open app'}</a>}
                 </div>
               </div>
             ))}

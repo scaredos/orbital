@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Terminal as XTerm } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { api, can, useMe, usePoll, wsUrl, type Grant, type Session } from '../api';
+import { api, can, dest, isSsh, useMe, usePoll, wsUrl, type Grant, type Node, type Session } from '../api';
 import { usable } from './Request';
 import { Callout, Empty, Icon } from '../ui';
 
@@ -39,7 +39,8 @@ export function Terminal({ grant: id }: { grant?: string }) {
 
 function PickGrant() {
   const [grants] = usePoll<Grant[]>('/v1/grants', 0);
-  const open = (grants ?? []).filter(g => usable(g) && g.service === 'ssh');
+  const [nodes] = usePoll<Node[]>('/v1/nodes', 0);
+  const open = (grants ?? []).filter(g => usable(g) && isSsh(nodes?.find(n => n.name === g.node_name), g.service));
   return (
     <>
       <div className="head rise"><div><h1>Terminal</h1><p className="sub">Browser SSH through the same recorded relay as <code>orbital ssh</code>.</p></div>
@@ -47,7 +48,7 @@ function PickGrant() {
       <div className="grid gap-3">
         {open.map(g => (
           <a key={g.id} className="card pad row no-underline" style={{ color: 'var(--text)' }} href={`#terminal/${g.id}`}>
-            <Icon name="terminal" size={18} /><b>{g.login}@{g.node_name}</b><span className="small">"{g.reason}"</span>
+            <Icon name="terminal" size={18} /><b>{dest(g)}</b><span className="small">"{g.reason}"</span>
             <span className="flex-1" /><span className="chip ok">until {new Date(g.expires_at!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
           </a>
         ))}
@@ -102,7 +103,7 @@ function Shell({ id }: { id: string }) {
         </div>
       </div>
       <div className="term rise" style={{ '--i': 1 } as React.CSSProperties}>
-        <div className="bar"><span className={`dot ${ctl.closed ? 'bad' : 'ok'}`} /><b>{grant ? `${grant.login}@${grant.node_name}` : '…'}</b>
+        <div className="bar"><span className={`dot ${ctl.closed ? 'bad' : 'ok'}`} /><b>{grant ? dest(grant) : '…'}</b>
           {grant?.emergency && <span className="chip bad">break-glass</span>}
           <span className="flex-1" />{grant && <span>Reason: "{grant.reason}"</span>}</div>
         {!!ctl.viewers?.length && <div className="banner" role="status"><Icon name="eye" size={14} />{ctl.viewers.join(', ')} {ctl.viewers.length > 1 ? 'are' : 'is'} watching this session</div>}
@@ -142,7 +143,7 @@ export function Live({ session: sid }: { session?: string }) {
   return (
     <>
       <div className="head rise">
-        <div><h1>Live: {s ? `${s.login}@${s.node_name}` : 'session'}</h1>
+        <div><h1>Live: {s ? dest(s) : 'session'}</h1>
           <p className="sub">Read-only view{s && <> of <b>{s.username}</b>'s session</>}. They see a banner saying you are watching.</p></div>
         <div className="flex-1" />
         <div className="row">
@@ -152,7 +153,7 @@ export function Live({ session: sid }: { session?: string }) {
       </div>
       {killed && <div className="mb-3"><Callout kind="warn">{killed}</Callout></div>}
       <div className="term rise">
-        <div className="bar"><span className={`dot ${closed ? 'bad' : 'live'}`} /><b>{s ? `${s.username} → ${s.login}@${s.node_name}` : sid}</b>
+        <div className="bar"><span className={`dot ${closed ? 'bad' : 'live'}`} /><b>{s ? `${s.username} → ${dest(s)}` : sid}</b>
           <span className="flex-1" />{s?.reason && <span>Reason: "{s.reason}"</span>}</div>
         <div className="banner" role="status"><Icon name="eye" size={14} />Watching read-only · your keystrokes are not sent</div>
         {closed && <div className="banner bad" role="status">{closed}</div>}

@@ -47,6 +47,8 @@ pub struct Request<'a> {
     pub service: &'a str,
     pub login: &'a str,
     pub emergency: bool,
+    /// an SSH service (the node's own sshd or an SSH network target): the login is checked against `logins`
+    pub ssh: bool,
 }
 
 pub fn login_allowed(rule: &Rule, username: &str, login: &str) -> bool {
@@ -73,7 +75,7 @@ pub fn applies(rule: &Rule, groups: &[String], node_labels: &BTreeMap<String, St
 
 pub fn matches(rule: &Rule, r: &Request) -> bool {
     let svc_ok = rule.services.iter().any(|s| s == "*" || s == r.service);
-    let login_ok = r.service != "ssh" || login_allowed(rule, r.username, r.login);
+    let login_ok = !r.ssh || login_allowed(rule, r.username, r.login);
     applies(rule, r.groups, r.node_labels) && svc_ok && login_ok
 }
 
@@ -116,7 +118,7 @@ mod tests {
     }
 
     fn req<'a>(user: &'a str, groups: &'a [String], labels: &'a BTreeMap<String, String>, login: &'a str) -> Request<'a> {
-        Request { username: user, groups, node_labels: labels, service: "ssh", login, emergency: false }
+        Request { username: user, groups, node_labels: labels, service: "ssh", login, emergency: false, ssh: true }
     }
 
     #[test]
@@ -150,6 +152,17 @@ mod tests {
         assert!(rules.iter().any(|r| applies(r, &devs, &dev)));
         assert!(!rules.iter().any(|r| applies(r, &devs, &prod)));
         assert!(!rules.iter().any(|r| applies(r, &none, &dev)));
+        // SSH network targets check logins like the node's sshd; web services don't
+        let t: Vec<Rule> = serde_json::from_value(serde_json::json!([
+            {"name": "net", "groups": ["devs"], "services": ["switch", "bmc"], "logins": ["admin"]}])).unwrap();
+        let mut r = req("alice", &devs, &dev, "admin");
+        r.service = "switch";
+        assert!(matches!(evaluate(&t, &r), Decision::Allow { .. }));
+        r.login = "root";
+        assert!(matches!(evaluate(&t, &r), Decision::Deny(_)), "login not listed");
+        r.service = "bmc";
+        r.ssh = false;
+        assert!(matches!(evaluate(&t, &r), Decision::Allow { .. }), "no login check for a web target");
         // wildcard label requires presence
         assert!(matches!(evaluate(&rules, &req("carol", &ops, &BTreeMap::new(), "root")), Decision::Deny(_)));
     }

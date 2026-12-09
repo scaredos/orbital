@@ -33,7 +33,8 @@ enum Cmd {
         #[arg(long)]
         local: bool,
     },
-    /// SSH to a node through Orbital: orbital ssh [login@]node [-- command]
+    /// SSH to a node through Orbital: orbital ssh [login@][target--]node [-- command]
+    /// (`target--node` reaches an SSH network target behind the node)
     Ssh {
         target: String,
         #[arg(short, long, env = "ORBITAL_REASON")]
@@ -48,7 +49,7 @@ enum Cmd {
     Proxy {
         #[arg(long)]
         grant: Option<String>,
-        /// login@node or login@node.orbital (when used from ~/.ssh/config)
+        /// login@[target--]node or login@[target--]node.orbital (when used from ~/.ssh/config)
         target: Option<String>,
     },
     /// Add a `Host *.orbital` block to ~/.ssh/config so plain ssh/scp/sftp/rsync work
@@ -349,18 +350,23 @@ fn prompt_tty(msg: &str) -> Result<String> {
 #[derive(Serialize, Deserialize, Default)]
 struct GrantCache(BTreeMap<String, String>);
 
-fn split_target(t: &str) -> (Option<String>, String) {
+/// "[login@][target--]node[.orbital]" -> (login, node, service)
+fn split_target(t: &str) -> (Option<String>, String, String) {
     let (login, host) = match t.split_once('@') {
         Some((l, h)) => (Some(l.to_string()), h),
         None => (None, t),
     };
-    (login, host.trim_end_matches(".orbital").to_string())
+    let host = host.trim_end_matches(".orbital");
+    match host.split_once("--") {
+        Some((svc, node)) => (login, node.to_string(), svc.to_string()),
+        None => (login, host.to_string(), "ssh".into()),
+    }
 }
 
-/// Reuses a cached approved grant for login@node or requests a new one (prompting for the reason).
-async fn get_grant(node: &str, login: Option<String>, reason: Option<String>, emergency: bool) -> Result<String> {
+/// Reuses a cached approved grant for login@[service--]node or requests a new one (prompting for the reason).
+async fn get_grant(node: &str, service: &str, login: Option<String>, reason: Option<String>, emergency: bool) -> Result<String> {
     let login = login.or_else(|| Config::load().username).context("not signed in: run `orbital login`")?;
-    let key = format!("{login}@{node}");
+    let key = if service == "ssh" { format!("{login}@{node}") } else { format!("{login}@{service}--{node}") };
     let mut cache: GrantCache = std::fs::read(path("grants.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if let Some(id) = cache.0.get(&key) {
         if let Ok(g) = api(reqwest::Method::GET, &format!("/v1/grants/{id}"), None).await {
@@ -374,7 +380,7 @@ async fn get_grant(node: &str, login: Option<String>, reason: Option<String>, em
         Some(r) if !r.trim().is_empty() => r,
         _ => prompt_tty(&format!("Reason for accessing {key}: "))?,
     };
-    let mut g = api_relogin(reqwest::Method::POST, "/v1/grants", Some(json!({"node": node, "login": login, "reason": reason, "emergency": emergency}))).await?;
+    let mut g = api_relogin(reqwest::Method::POST, "/v1/grants", Some(json!({"node": node, "service": service, "login": login, "reason": reason, "emergency": emergency}))).await?;
     let id = g["id"].as_str().context("grant id")?.to_string();
     if g["status"] == "pending" {
         eprintln!("access to {key} needs approval; request {id} is waiting for an approver...");
@@ -429,11 +435,12 @@ fn self_exe() -> Result<String> {
 }
 
 async fn cmd_ssh(target: String, reason: Option<String>, emergency: bool, command: Vec<String>) -> Result<i32> {
-    let (login, node) = split_target(&target);
+    let (login, node, service) = split_target(&target);
     let login = login.or_else(|| Config::load().username).context("not signed in: run `orbital login`")?;
-    let grant = get_grant(&node, Some(login.clone()), reason, emergency).await?;
+    let grant = get_grant(&node, &service, Some(login.clone()), reason, emergency).await?;
     let mut args = ssh_opts(format!("\"{}\" proxy --grant {grant}", self_exe()?));
-    args.extend(["-l".into(), login, node]);
+    let host = if service == "ssh" { node } else { format!("{service}--{node}") };
+    args.extend(["-l".into(), login, host]);
     args.extend(command);
     let st = std::process::Command::new("ssh").args(&args).status().context("running ssh (is OpenSSH installed?)")?;
     Ok(st.code().unwrap_or(1))
@@ -443,8 +450,8 @@ async fn cmd_proxy(grant: Option<String>, target: Option<String>) -> Result<()> 
     let id = match (grant, target) {
         (Some(g), _) => g,
         (None, Some(t)) => {
-            let (login, node) = split_target(&t);
-            get_grant(&node, login, std::env::var("ORBITAL_REASON").ok(), false).await?
+            let (login, node, service) = split_target(&t);
+            get_grant(&node, &service, login, std::env::var("ORBITAL_REASON").ok(), false).await?
         }
         _ => bail!("usage: orbital proxy --grant <id> | <login@node>"),
     };
@@ -533,9 +540,13 @@ async fn run(cli: Cli) -> Result<i32> {
             let v = api_relogin(M::GET, "/v1/nodes", None).await?;
             for n in v.as_array().ok_or_else(|| anyhow!("bad response"))? {
                 let labels: Vec<String> = n["labels"].as_object().map(|o| o.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect()).unwrap_or_default();
-                let svcs: Vec<&String> = n["services"].as_object().map(|o| o.keys().collect()).unwrap_or_default();
+                let mut svcs: Vec<String> = n["services"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                // network targets: name->host:port
+                if let Some(t) = n["targets"].as_object() {
+                    svcs.extend(t.iter().map(|(k, v)| format!("{k}->{}:{}", v["host"].as_str().unwrap_or("?"), v["port"])));
+                }
                 let st = if n["online"] == true { "online" } else if n["stale"] == true { "stale" } else { "offline" };
-                println!("{:<24} {:<8} {:<30} {}", n["name"].as_str().unwrap_or(""), st, labels.join(","), svcs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(","));
+                println!("{:<24} {:<8} {:<30} {}", n["name"].as_str().unwrap_or(""), st, labels.join(","), svcs.join(","));
             }
         }
         Cmd::Node { cmd: NodeCmd::Add } => {
@@ -583,8 +594,9 @@ mod tests {
     use super::*;
     #[test]
     fn targets_and_time() {
-        assert_eq!(split_target("deploy@web1.orbital"), (Some("deploy".into()), "web1".into()));
-        assert_eq!(split_target("web1"), (None, "web1".into()));
+        assert_eq!(split_target("deploy@web1.orbital"), (Some("deploy".into()), "web1".into(), "ssh".into()));
+        assert_eq!(split_target("web1"), (None, "web1".into(), "ssh".into()));
+        assert_eq!(split_target("admin@switch--web1.orbital"), (Some("admin".into()), "web1".into(), "switch".into()));
         let left = chrono_secs_left("2000-01-01T00:00:00.123Z").unwrap();
         let expect = 946684800 - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         assert!((left - expect).abs() <= 1);

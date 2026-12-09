@@ -2,7 +2,8 @@
 
 use crate::{replica_urls, App, AppRef};
 use anyhow::{anyhow, bail, Context, Result};
-use orbital_proto::{mux, read_msg, sha256_hex, sign_grant, write_msg, Control, GrantClaims, Hello, HelloReply, StreamOpen, StreamReply};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use orbital_proto::{mux, read_msg, sha256_hex, sign_grant, write_msg, Control, GrantClaims, Hello, HelloReply, StreamOpen, StreamReply, Target};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::atomic::{AtomicU64, Ordering}, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
@@ -17,6 +18,8 @@ pub struct Tunnel {
     /// messages to write on the node's control stream
     pub ctrl: tokio::sync::mpsc::Sender<Control>,
     pub arch: String,
+    /// the agent understands `Control::Targets` (agents that predate network targets would drop the tunnel)
+    pub targets: bool,
 }
 
 static CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -65,7 +68,7 @@ async fn handle(app: AppRef, acceptor: TlsAcceptor, sock: tokio::net::TcpStream)
             };
             write_msg(&mut tls, &reply).await
         }
-        Hello::Connect { version, arch, services } => {
+        Hello::Connect { version, arch, services, allow_networks, ssh_key } => {
             let der = peer.context("client certificate required")?;
             let (node_id, serial) = cert_identity(&der)?;
             let revoked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM revoked_certs WHERE serial = $1)")
@@ -73,7 +76,7 @@ async fn handle(app: AppRef, acceptor: TlsAcceptor, sock: tokio::net::TcpStream)
                 .fetch_one(&app.db)
                 .await?;
             let known: Option<String> = sqlx::query_scalar(
-                "UPDATE nodes SET last_seen = now(), version = $3, services = $4, arch = NULLIF($5, '')
+                "UPDATE nodes SET last_seen = now(), version = $3, services = $4, arch = NULLIF($5, ''), allow_networks = $6, ssh_key = $7
                  WHERE id = $1 AND (cert_serial = $2 OR prev_serial = $2) RETURNING name",
             )
             .bind(node_id)
@@ -81,6 +84,8 @@ async fn handle(app: AppRef, acceptor: TlsAcceptor, sock: tokio::net::TcpStream)
             .bind(&version)
             .bind(sqlx::types::Json(&services))
             .bind(&arch)
+            .bind(allow_networks.as_ref().map(sqlx::types::Json))
+            .bind(&ssh_key)
             .fetch_optional(&app.db)
             .await?;
             let name = match (revoked, known) {
@@ -93,7 +98,7 @@ async fn handle(app: AppRef, acceptor: TlsAcceptor, sock: tokio::net::TcpStream)
             };
             write_msg(&mut tls, &HelloReply::Ok).await?;
             crate::update::on_connect(&app, node_id, &version).await;
-            run_tunnel(app, tls, node_id, name, arch).await
+            run_tunnel(app, tls, node_id, name, arch, allow_networks.is_some()).await
         }
     }
 }
@@ -150,7 +155,7 @@ async fn enroll(
     })
 }
 
-async fn run_tunnel<T>(app: AppRef, io: T, node_id: Uuid, name: String, arch: String) -> Result<()>
+async fn run_tunnel<T>(app: AppRef, io: T, node_id: Uuid, name: String, arch: String, targets: bool) -> Result<()>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -158,12 +163,12 @@ where
     let conn_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
     let cancel = CancellationToken::new();
     let (ctrl, mut ctrl_rx) = tokio::sync::mpsc::channel(4);
-    let t = Tunnel { mux: m.clone(), conn_id, cancel: cancel.clone(), ctrl, arch: arch.clone() };
+    let t = Tunnel { mux: m.clone(), conn_id, cancel: cancel.clone(), ctrl, arch: arch.clone(), targets };
     if let Some(old) = app.tunnels.lock().await.insert(node_id, t) {
         old.cancel.cancel();
     }
     tracing::info!("node {name} ({node_id}) connected");
-    let res = control(&app, &mut inbound, &mut ctrl_rx, node_id, &arch, &cancel).await;
+    let res = control(&app, &mut inbound, &mut ctrl_rx, node_id, &arch, targets, &cancel).await;
     {
         let mut t = app.tunnels.lock().await;
         if t.get(&node_id).map(|t| t.conn_id) == Some(conn_id) {
@@ -180,6 +185,7 @@ async fn control(
     outbox: &mut tokio::sync::mpsc::Receiver<Control>,
     node_id: Uuid,
     arch: &str,
+    targets: bool,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let ctrl = timeout(Duration::from_secs(10), inbound.recv()).await?.context("no control stream")?;
@@ -195,6 +201,10 @@ async fn control(
         }
     });
     write_msg(&mut w, &Control::Replicas { urls: replica_urls(app).await }).await?;
+    if targets {
+        let t: sqlx::types::Json<BTreeMap<String, Target>> = sqlx::query_scalar("SELECT targets FROM nodes WHERE id = $1").bind(node_id).fetch_one(&app.db).await?;
+        write_msg(&mut w, &Control::Targets { targets: t.0 }).await?;
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     loop {
         tokio::select! {
@@ -223,14 +233,36 @@ async fn control(
                     write_msg(&mut w, &Control::Renewed { cert_pem, not_after }).await?;
                 }
                 Control::UpdateFailed { error } => crate::update::on_failed(app, node_id, &error).await,
+                Control::SshKey { public_key } => {
+                    let name: Option<String> = sqlx::query_scalar("UPDATE nodes SET ssh_key = $2 WHERE id = $1 RETURNING name")
+                        .bind(node_id).bind(&public_key).fetch_optional(&app.db).await?;
+                    app.audit("node.ssh_key_rotated", "warn", None, json!({"node": name, "node_id": node_id, "ssh_key": public_key})).await;
+                }
                 other => tracing::debug!("ignoring control message {other:?}"),
             },
         }
     }
 }
 
-/// Opens a data stream to `service` on a node, authorized by a freshly signed grant token.
-pub async fn open_stream(app: &App, node_id: Uuid, claims: GrantClaims) -> Result<mux::Stream> {
+/// Re-sends every local tunnel's node its targets (after a change on any replica, and periodically).
+pub async fn push_targets(app: &App) -> Result<()> {
+    let tunnels: Vec<(Uuid, tokio::sync::mpsc::Sender<Control>)> =
+        app.tunnels.lock().await.iter().filter(|(_, t)| t.targets).map(|(id, t)| (*id, t.ctrl.clone())).collect();
+    if tunnels.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = tunnels.iter().map(|t| t.0).collect();
+    let rows: Vec<(Uuid, sqlx::types::Json<BTreeMap<String, Target>>)> =
+        sqlx::query_as("SELECT id, targets FROM nodes WHERE id = ANY($1)").bind(&ids).fetch_all(&app.db).await?;
+    for (id, targets) in rows {
+        if let Some((_, ctrl)) = tunnels.iter().find(|t| t.0 == id) {
+            let _ = ctrl.try_send(Control::Targets { targets: targets.0 }); // full outbox: the next push catches up
+        }
+    }
+    Ok(())
+}
+
+async fn open(app: &App, node_id: Uuid, claims: &GrantClaims, sign: Option<String>) -> Result<(mux::Stream, StreamReply)> {
     let m = app
         .tunnels
         .lock()
@@ -239,10 +271,22 @@ pub async fn open_stream(app: &App, node_id: Uuid, claims: GrantClaims) -> Resul
         .map(|t| t.mux.clone())
         .context("node is not connected to this replica")?;
     let mut s = m.open().await?;
-    write_msg(&mut s, &StreamOpen { token: sign_grant(&app.keys.grant_key, &claims) }).await?;
+    write_msg(&mut s, &StreamOpen { token: sign_grant(&app.keys.grant_key, claims), sign }).await?;
     let r: StreamReply = timeout(Duration::from_secs(10), read_msg(&mut s)).await??;
     if !r.ok {
-        bail!("agent refused stream: {}", r.error.unwrap_or_default());
+        bail!("agent refused stream: {}", r.error.clone().unwrap_or_default());
     }
-    Ok(s)
+    Ok((s, r))
+}
+
+/// Opens a data stream to `service` on a node, authorized by a freshly signed grant token.
+pub async fn open_stream(app: &App, node_id: Uuid, claims: GrantClaims) -> Result<mux::Stream> {
+    Ok(open(app, node_id, &claims, None).await?.0)
+}
+
+/// Has the node sign an SSH userauth request with its node SSH key (for an SSH network target login).
+/// Returns the raw Ed25519 signature.
+pub async fn ssh_sign(app: &App, node_id: Uuid, claims: &GrantClaims, data: &[u8]) -> Result<Vec<u8>> {
+    let (_, r) = open(app, node_id, claims, Some(B64.encode(data))).await?;
+    B64.decode(r.signature.context("agent sent no signature")?).context("bad signature encoding")
 }

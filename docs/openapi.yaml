@@ -261,6 +261,73 @@ paths:
         "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for this node }
         "404": { $ref: "#/components/responses/Error", description: No such node }
 
+  /v1/nodes/{name}/targets/{target}:
+    put:
+      tags: [nodes]
+      summary: Add or replace a network target
+      description: |
+        A network target is a `host:port` on the node's network that the node proxies to, like one of
+        its own services: policy `services`, grants, SSH (kind `ssh`), the HTTPS app proxy (kinds `http`
+        and `https`) and audit all use the target's name. Needs `nodes:write` on the node. The node's
+        agent must report `allow_networks`; an address outside them is refused here, and the agent
+        resolves host names and refuses addresses outside them when it dials. Every replica pushes the
+        new list to the agent. Audited as `node.target_set`.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: target, in: path, required: true, description: "Target name: 1-63 chars of `[a-z0-9-_]`, no leading `-`, no `--`", schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Target" }
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Target"
+                  - { type: object, properties: { node: { type: string }, target: { type: string } } }
+        "400": { $ref: "#/components/responses/Error", description: "Bad name, kind, host or port, or an address outside the node's `allow_networks`" }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for this node }
+        "404": { $ref: "#/components/responses/Error", description: No such node }
+        "409": { $ref: "#/components/responses/Error", description: "The node has a local service of that name, its agent predates network targets, or its `allow_networks` is empty" }
+    delete:
+      tags: [nodes]
+      summary: Remove a network target
+      description: |
+        Needs `nodes:write` on the node. Revokes the target's pending and approved grants, which ends
+        its live sessions. Audited as `node.target_removed`.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: target, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Removed
+          content: { application/json: { schema: { type: object, properties: { node: { type: string }, removed: { type: string } } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for this node }
+        "404": { $ref: "#/components/responses/Error", description: No such node or target }
+
+  /v1/nodes/{name}/ssh-key/rotate:
+    post:
+      tags: [nodes]
+      summary: Rotate the node SSH key
+      description: |
+        The node SSH key is what SSH network targets accept (`ssh_key` on the node). It is generated on
+        the node and never leaves it. This asks the agent for a new one; the agent reports the new public
+        key shortly after (audited as `node.ssh_key_rotated`) and the old key stops working. Needs
+        `nodes:write` on the node, and the node connected to the replica that serves the request.
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "202":
+          description: Rotation requested; poll `GET /v1/nodes/{name}` until `ssh_key` changes
+          content: { application/json: { schema: { type: object, properties: { node: { type: string }, rotating: { type: boolean } } } } }
+        "403": { $ref: "#/components/responses/Error", description: Missing `nodes:write` for this node }
+        "404": { $ref: "#/components/responses/Error", description: No such node }
+        "409": { $ref: "#/components/responses/Error", description: The node is not connected to this replica, or its agent predates node SSH keys }
+
   /v1/join-tokens:
     get:
       tags: [nodes]
@@ -595,7 +662,7 @@ paths:
         Used by `orbital proxy`. Send `Connection: upgrade` and `Upgrade: orbital-ssh`; after `101` the
         connection is a raw byte pipe to the orchestrator's SSH relay, which expects an SSH client
         authenticating with the device certificate. The grant must be the caller's, approved,
-        unexpired, for service `ssh`, and still allowed by policy.
+        unexpired, for service `ssh` or an SSH network target, and still allowed by policy.
       parameters:
         - { name: grant, in: query, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -1044,6 +1111,24 @@ components:
         stale: { type: boolean, description: Not seen for ORBITAL_STALE_DAYS }
         arch: { type: [string, "null"], description: "x86_64 or aarch64, as the agent reports it; null for agents too old to report it" }
         update_available: { type: boolean, description: The node runs an older version than the release bundled for its architecture }
+        targets:
+          type: object
+          description: Network targets, by name
+          additionalProperties: { $ref: "#/components/schemas/Target" }
+          examples: [{ switch1: { kind: ssh, host: 10.0.0.5, port: 22 } }]
+        allow_networks:
+          type: [array, "null"]
+          items: { type: string }
+          description: CIDRs the agent lets network targets point into (its config.toml); empty = targets off; null = an agent that predates network targets
+        ssh_key: { type: [string, "null"], description: "OpenSSH public key of the node SSH key, which SSH network targets accept" }
+
+    Target:
+      type: object
+      required: [kind, host, port]
+      properties:
+        kind: { type: string, enum: [ssh, http, https], description: "`https`: the app proxy speaks TLS to it (certificate not verified)" }
+        host: { type: string, description: DNS name or IP address, resolved by the agent }
+        port: { type: integer, minimum: 1, maximum: 65535 }
 
     Rollouts:
       type: object
@@ -1129,7 +1214,7 @@ components:
       required: [node, reason]
       properties:
         node: { type: string }
-        service: { type: string, default: ssh }
+        service: { type: string, default: ssh, description: "`ssh`, another service of the node, or one of its network targets" }
         login: { type: string, description: Defaults to the caller's username }
         reason: { type: string, minLength: 1, maxLength: 1000 }
         emergency: { type: boolean, default: false }

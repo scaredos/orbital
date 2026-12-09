@@ -23,5 +23,13 @@
     "node_labels": { "env": "dev" },
     "services": ["web", "tlsweb"],
     "max_ttl_secs": 3600
+  },
+  {
+    "name": "devs-net",
+    "groups": ["devs"],
+    "node_labels": { "env": "dev" },
+    "services": ["switch", "devweb", "pg"],
+    "logins": ["{{user.username}}"],
+    "max_ttl_secs": 3600
   }
 ]

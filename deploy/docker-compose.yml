@@ -73,6 +73,14 @@ services:
     hostname: test
     volumes: ["./e2e:/e2e:ro"] # app.py: the sample web app
 
+  # A device on the node's network (a switch, a BMC): sshd that trusts no Orbital CA, plus a web app.
+  # The E2E reaches it as network targets of node "test".
+  device:
+    image: orbital/testbox:dev
+    hostname: device
+    volumes: ["./e2e:/e2e:ro"]
+    depends_on: [host]
+
   # A user workstation: OpenSSH client + orbital CLI.
   client:
     image: orbital/testbox:dev
