@@ -21,7 +21,7 @@ use axum::{
 use russh::{client, keys::PublicKeyOrCertificate, ChannelMsg, Disconnect};
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
@@ -113,7 +113,18 @@ impl client::Handler for Local {
 async fn run_terminal(app: AppRef, sock: &mut WebSocket, g: ssh::GrantRow, user: User, sid: Uuid, cols: u32, rows: u32) -> Result<()> {
     let (relay_end, client_end) = tokio::io::duplex(1 << 16);
     let login = g.login.clone();
-    tokio::spawn(ssh::serve_connection(app.clone(), relay_end, g, user, sid, true));
+    let relay = tokio::spawn(ssh::serve_connection(app.clone(), relay_end, g, user, sid, true));
+    let r = shell(&app, sock, client_end, login, sid, cols, rows).await;
+    if r.is_err() {
+        // the relay's reason (e.g. the node's sshd refused us) beats the client side's bare disconnect
+        if let Ok(Ok(Some(why))) = tokio::time::timeout(Duration::from_secs(2), relay).await {
+            bail!(why);
+        }
+    }
+    r
+}
+
+async fn shell(app: &AppRef, sock: &mut WebSocket, client_end: tokio::io::DuplexStream, login: String, sid: Uuid, cols: u32, rows: u32) -> Result<()> {
     let mut c = client::connect_stream(Arc::new(client::Config::default()), client_end, Local).await?;
     if !c.authenticate_none(login).await?.success() {
         bail!("relay refused the session (see audit log)");

@@ -342,6 +342,55 @@ paths:
                   ssh_node_ca: { type: string, description: OpenSSH public key nodes' sshd trusts (`TrustedUserCAKeys`) }
                   ssh_relay_host_key: { type: string, description: OpenSSH host key of the SSH relay }
 
+  /v1/apps/open:
+    post:
+      tags: [grants]
+      summary: Open an HTTPS app
+      description: |
+        Portal flow for `https://<app>.<ORBITAL_APPS_DOMAIN>`. With a usable grant for the app's service, returns a
+        single-use, 60-second handoff link the app host trades for its own cookie. Without one, says which node
+        and service to request a grant for (`POST /v1/grants`), after checking that some rule could allow it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app]
+              properties:
+                app: { type: string, description: "Host label: `<service>` or `<service>--<node>`" }
+      responses:
+        "200":
+          description: Handoff link, or the grant to request
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    properties: { url: { type: string } }
+                  - type: object
+                    properties:
+                      need_grant: { type: boolean }
+                      node: { type: string }
+                      service: { type: string }
+        "400": { $ref: "#/components/responses/Error", description: Bad app name }
+        "403": { $ref: "#/components/responses/Error", description: No rule allows the user this service }
+        "404": { $ref: "#/components/responses/Error", description: HTTPS apps are not configured, or no node exposes the service }
+  /.well-known/jwks.json:
+    get:
+      tags: [system]
+      summary: Key for verifying X-Orbital-JWT
+      description: No authentication. The Ed25519 public key that signs the identity JWT passed to HTTPS apps.
+      security: []
+      responses:
+        "200":
+          description: JSON Web Key Set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys: { type: array, items: { type: object } }
   /v1/rollouts:
     get:
       tags: [updates]

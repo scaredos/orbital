@@ -34,6 +34,7 @@ All settings are flags or `ORBITAL_*` env vars (`orbital-orchestrator --help`). 
 | `ORBITAL_AGENT_DIR` | Agent binaries `orbital-agent-<arch>` and their release signatures `orbital-agent-<arch>.sig` (default `/usr/share/orbital/agents`, where the image puts them) |
 | `ORBITAL_AUTO_UPDATE_LABELS` | Opt-in auto-update: nodes carrying all of these labels (`k=v,k=v`, e.g. `auto_update=true`) are moved to the bundled agent release. Unset = off |
 | `ORBITAL_AUTO_UPDATE_HOURS` | UTC hours in which auto-update may start a rollout: `2-4` (default) is 02:00-03:59, `22-2` wraps past midnight |
+| `ORBITAL_APPS_DOMAIN` | Base domain for HTTPS apps, e.g. `apps.orbital.example.com` (unset = off). See below |
 
 Every audit event is also written to stdout as one JSON line (`{"audit": {...}}`) for your log shipper.
 Recordings (`*.cast`, asciicast v2) live in `$ORBITAL_DATA_DIR/recordings`; each session row stores the file's SHA-256.
@@ -118,3 +119,43 @@ Service accounts manage Orbital; they cannot open SSH sessions, which need a dev
 
 Live view streams a running SSH session read-only to users with `recordings:view`; the user is told
 who is watching. It attaches on the replica that holds the session.
+
+## HTTPS apps
+
+With `ORBITAL_APPS_DOMAIN=apps.orbital.example.com`, a service a node exposes (`orbital-agent install --expose
+grafana=3000`) is reachable at `https://grafana.apps.orbital.example.com`. If several nodes expose the same
+name, use `https://<service>--<node>.apps.orbital.example.com`. The upstream speaks plain HTTP/1.1 on the
+node's localhost; WebSockets and streamed bodies pass through. Service names in host names are lowercase.
+
+DNS: point a wildcard record at the orchestrator (or its load balancer), next to the portal's record:
+
+```
+orbital.example.com.         A      203.0.113.10
+*.apps.orbital.example.com.  CNAME  orbital.example.com.
+```
+
+TLS: the self-issued certificate adds `*.<ORBITAL_APPS_DOMAIN>` automatically (clients trust `ca.pem`).
+A BYO certificate (`ORBITAL_TLS_CERT`) must cover both the portal name and `*.<ORBITAL_APPS_DOMAIN>`.
+Prefer an apps domain that is not a parent of the portal's name; a separate registrable domain
+(e.g. `*.orbital-apps.example.net`) also keeps apps from setting cookies for the portal's domain.
+
+Access works like SSH: a rule must list the service (`"services": ["grafana"]`; `logins` don't apply),
+and the first visit sends the browser through the portal's SSO to ask for a reason. Approval-required
+and break-glass rules behave as for SSH. The portal then hands the browser back with a single-use,
+60-second code that the app host trades for its own host-only cookie (the portal cookie never reaches
+an app). Every request re-checks the grant and the policy: a revoked grant, a policy change or a
+removed group (re-read from the IdP at most every `ORBITAL_RECHECK_SECS`) gets the next request a 403,
+and the session is closed. Each request is an `http.request` audit event (user, app, method, path
+without the query string, status, bytes, duration; no bodies) on the same Postgres/stdout/webhook pipeline.
+
+The app receives, on every request (any client-sent `X-Orbital-*` header is dropped first, and so are
+Orbital's own cookies):
+
+| Header | Value |
+|---|---|
+| `X-Orbital-User` | Orbital username |
+| `X-Orbital-Email` | email from the IdP (may be empty) |
+| `X-Orbital-JWT` | EdDSA (Ed25519) JWT, 60 s: `iss` (portal URL), `aud` (app host), `sub` (IdP subject), `preferred_username`, `email`, `groups`, `iat`, `exp` |
+
+Verify the JWT against `<PUBLIC_URL>/.well-known/jwks.json` (`kid` in the header). The signing key is sealed
+with the KEK in Postgres, like the CA keys.

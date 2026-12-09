@@ -460,7 +460,8 @@ async fn relay(ctx: Arc<Ctx>, up: Arc<client::Handle<Up>>, mut down: Channel<Msg
 }
 
 /// `web`: the in-process connection from the browser terminal (auth "none", no device cert).
-pub async fn serve_connection<T>(app: AppRef, io: T, grant: GrantRow, user: User, session_id: Uuid, web: bool)
+/// Returns why the relay failed, if it did (the browser terminal shows it).
+pub async fn serve_connection<T>(app: AppRef, io: T, grant: GrantRow, user: User, session_id: Uuid, web: bool) -> Option<String>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -497,14 +498,12 @@ where
     if let Some(up) = ctx.upstream.lock().await.take() {
         let _ = up.disconnect(Disconnect::ByApplication, "", "en").await;
     }
+    let failed = res.as_ref().err().map(|e| format!("{e:#}"));
     if !started {
-        return;
+        return failed;
     }
     let killed = ctx.kill_reason.lock().unwrap().clone();
-    let reason = killed.clone().unwrap_or_else(|| match &res {
-        Ok(()) => "closed".into(),
-        Err(e) => format!("{e:#}"),
-    });
+    let reason = killed.clone().or_else(|| failed.clone()).unwrap_or_else(|| "closed".into());
     let rec = ctx.rec.lock().unwrap().finish();
     let _ = sqlx::query("UPDATE sessions SET ended_at = now(), end_reason = $2, recording_path = $3, recording_sha256 = $4 WHERE id = $1")
         .bind(ctx.session_id)
@@ -516,6 +515,7 @@ where
     app.audit("session.ended", "info", Some(&ctx.user.username),
         json!({"session": ctx.session_id, "node": ctx.grant.node_name, "reason": reason, "recording_sha256": rec.map(|r| r.1)}))
         .await;
+    failed
 }
 
 // ---------------------------------------------------------------- live revocation
@@ -559,6 +559,15 @@ async fn recheck(app: &AppRef, refresh_idp: bool) -> Result<()> {
             }
         }
     }
+
+    // HTTPS app sessions are checked on every request; close the ones whose grant ran out
+    sqlx::query(
+        "UPDATE sessions s SET ended_at = now(), end_reason = CASE WHEN g.status = 'approved' THEN 'grant expired' ELSE 'grant ' || g.status END
+         FROM grants g WHERE g.id = s.grant_id AND s.protocol = 'https' AND s.ended_at IS NULL
+           AND (g.status <> 'approved' OR g.expires_at < now())",
+    )
+    .execute(&app.db)
+    .await?;
 
     let live: Vec<(Uuid, Uuid, Option<Uuid>)> = app.live.lock().await.iter().map(|(s, l)| (*s, l.user_id, l.device_id)).collect();
     if live.is_empty() {

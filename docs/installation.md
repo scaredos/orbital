@@ -114,6 +114,10 @@ that are easy to get wrong:
 - **TLS.** Without `ORBITAL_TLS_CERT`/`ORBITAL_TLS_KEY` the portal serves a certificate from Orbital's
   own CA, covering `ORBITAL_TLS_SANS`. Users then need `<data dir>/ca.pem` (see step 4). With your own
   certificate they need nothing. The agent port always uses Orbital's CA; agents pin it at enrollment.
+- **HTTPS apps.** Set `ORBITAL_APPS_DOMAIN` (e.g. `apps.orbital.example.com`) and a wildcard DNS record
+  for it pointing at the orchestrator; a service `grafana` is then served at `https://grafana.<apps domain>`.
+  A BYO certificate must also cover `*.<apps domain>`. Upstreams must speak plain HTTP. See
+  [`deploy/README.md`](../deploy/README.md#https-apps).
 - **Behind a reverse proxy**, set `ORBITAL_CLIENT_IP_HEADER`, or every break-glass attempt appears to
   come from the proxy and the throttle locks everyone out together.
 - **Break-glass.** `ORBITAL_ADMIN_PASSWORD` enables a local `admin` account for when the IdP is down.
@@ -169,7 +173,7 @@ sudo ./orbital-agent install -y --name db-prod-02 --label env=prod --label team=
 | `-y`, `--yes` | Accept defaults, never prompt |
 | `--name <name>` | Node name (default: the hostname) |
 | `--label k=v` | Node label, repeatable. Labels pinned on the join token win |
-| `--expose name=port` | Service to expose, repeatable (default with `-y`: `ssh=22`) |
+| `--expose name=port` | Service to expose, repeatable (default with `-y`: `ssh=22`). Names are stored lowercase; policy rules match them exactly, and SSH access needs the service named `ssh` |
 | `--no-service` | Do not install the systemd unit |
 | `--no-sshd` | Do not touch sshd's configuration |
 | `--config-dir`, `--state-dir` | Default `/etc/orbital` and `/var/lib/orbital` |

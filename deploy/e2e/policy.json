@@ -16,5 +16,12 @@
     "require_approval": true,
     "emergency": true,
     "max_ttl_secs": 900
+  },
+  {
+    "name": "devs-web",
+    "groups": ["devs"],
+    "node_labels": { "env": "dev" },
+    "services": ["web"],
+    "max_ttl_secs": 3600
   }
 ]

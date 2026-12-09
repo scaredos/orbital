@@ -1,7 +1,7 @@
 //! Public HTTPS API; the portal itself is served by web.rs.
 
 use crate::{
-    accounts,
+    accounts, apps,
     auth::{self, err, ApiResult, User},
     policy::{self, Decision, Rule},
     rbac, replica_urls, update,
@@ -25,7 +25,10 @@ use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 pub async fn serve(app: AppRef) -> Result<()> {
-    let tls = crate::keys::public_tls(&app.keys, &app.cfg.tls_sans, app.cfg.tls_cert.as_deref(), app.cfg.tls_key.as_deref())?;
+    // self-issued portal cert also covers *.<apps domain>; a BYO cert must include it too
+    let mut sans = app.cfg.tls_sans.clone();
+    sans.extend(app.cfg.apps_domain.as_ref().map(|d| format!("*.{d}")));
+    let tls = crate::keys::public_tls(&app.keys, &sans, app.cfg.tls_cert.as_deref(), app.cfg.tls_key.as_deref())?;
     let addr: std::net::SocketAddr = app.cfg.listen.parse()?;
     let router = Router::new()
         .route("/healthz", get(healthz))
@@ -67,7 +70,10 @@ pub async fn serve(app: AppRef) -> Result<()> {
         .route("/v1/rbac/roles/{name}", put(rbac::put_role).delete(rbac::delete_role))
         .route("/v1/rbac/bindings", post(rbac::add_binding).delete(rbac::delete_binding))
         .route("/v1/connect", get(connect))
+        .route("/v1/apps/open", post(apps::open))
+        .route("/.well-known/jwks.json", get(apps::jwks))
         .fallback(web::asset)
+        .layer(axum::middleware::from_fn_with_state(app.clone(), apps::route))
         .with_state(app);
     tracing::info!("api listening on https://{addr}");
     axum_server::bind_rustls(addr, axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls)))
@@ -526,8 +532,10 @@ async fn list_approvals(State(app): State<AppRef>, user: User) -> ApiResult<Json
 async fn list_sessions(State(app): State<AppRef>, user: User) -> ApiResult<Json<Value>> {
     let (global, teams) = user.scope("audit:read")?;
     let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(s) || jsonb_build_object('reason', g.reason, 'files',
-            (SELECT coalesce(jsonb_agg(to_jsonb(f) - 'session_id' ORDER BY f.id), '[]') FROM file_ops f WHERE f.session_id = s.id))
+        "SELECT to_jsonb(s) || jsonb_build_object('reason', g.reason, 'service', g.service, 'files',
+            (SELECT coalesce(jsonb_agg(to_jsonb(f) - 'session_id' ORDER BY f.id), '[]') FROM file_ops f WHERE f.session_id = s.id),
+            'requests', CASE WHEN s.protocol = 'https' THEN
+              (SELECT count(*) FROM audit_events a WHERE a.data->>'session' = s.id::text AND a.kind = 'http.request') END)
          FROM sessions s LEFT JOIN nodes n ON n.id = s.node_id LEFT JOIN grants g ON g.id = s.grant_id
          WHERE $1 OR n.labels->>'team' = ANY($2)
          ORDER BY s.started_at DESC LIMIT 200",
@@ -681,7 +689,7 @@ async fn connect(State(app): State<AppRef>, user: User, Query(q): Query<ConnectQ
     let on_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match on_upgrade.await {
-            Ok(up) => ssh::serve_connection(app, hyper_util::rt::TokioIo::new(up), g, user, Uuid::new_v4(), false).await,
+            Ok(up) => drop(ssh::serve_connection(app, hyper_util::rt::TokioIo::new(up), g, user, Uuid::new_v4(), false).await),
             Err(e) => tracing::warn!("upgrade failed: {e}"),
         }
     });

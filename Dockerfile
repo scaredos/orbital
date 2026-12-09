@@ -47,7 +47,7 @@ ENTRYPOINT ["/usr/local/bin/orbital-orchestrator"]
 
 # Debian box with sshd + OpenSSH client + the CLI: plays the "host" and the "client" in the E2E.
 FROM debian:bookworm-slim AS testbox
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-server openssh-client curl ca-certificates procps python3 \
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server openssh-client curl ca-certificates procps python3 python3-cryptography \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /run/sshd && ssh-keygen -A \
  && for u in alice carol deploy; do useradd -m -s /bin/bash $u && usermod -p '*' $u; done

@@ -162,7 +162,8 @@ pub async fn install(a: InstallArgs) -> Result<()> {
     let mut services = BTreeMap::new();
     for e in &a.expose {
         let (n, p) = kv(e)?;
-        services.insert(n, p.parse::<u16>().with_context(|| format!("bad port in {e:?}"))?);
+        // names are matched exactly by policy and the relay ("ssh"), so keep them lowercase
+        services.insert(n.to_lowercase(), p.parse::<u16>().with_context(|| format!("bad port in {e:?}"))?);
     }
     if services.is_empty() {
         let ports = listening_ports();
@@ -172,7 +173,7 @@ pub async fn install(a: InstallArgs) -> Result<()> {
             let picked = MultiSelect::new().with_prompt("Services to expose (space to toggle)").items(&items).defaults(&defaults).interact()?;
             for i in picked {
                 let n: String = Input::new().with_prompt(format!("Name for port {}", ports[i])).default(default_service_name(ports[i])).interact_text()?;
-                services.insert(n, ports[i]);
+                services.insert(n.trim().to_lowercase(), ports[i]);
             }
         } else {
             services.insert("ssh".into(), 22);

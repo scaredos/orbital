@@ -260,6 +260,8 @@ pub struct Keys {
     /// the MITM's host key (shared by all replicas)
     pub ssh_host_key: PrivateKey,
     pub grant_key: ed25519_dalek::SigningKey,
+    /// signs the X-Orbital-JWT identity tokens handed to HTTPS apps (published at /.well-known/jwks.json)
+    pub app_jwt_key: ed25519_dalek::SigningKey,
 }
 
 /// Insert-if-absent then read back, so concurrently starting replicas converge on one key.
@@ -288,6 +290,15 @@ fn gen_ssh() -> Result<(String, Vec<u8>)> {
     Ok((k.public_key().to_openssh()?, k.to_openssh(LineEnding::LF)?.as_bytes().to_vec()))
 }
 
+async fn ed25519_key(db: &PgPool, kek: &Kek, name: &str) -> Result<ed25519_dalek::SigningKey> {
+    let (_, seed) = load_or_create(db, kek, name, || {
+        let seed: [u8; 32] = rand::random();
+        Ok((hex::encode(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().as_bytes()), seed.to_vec()))
+    })
+    .await?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&seed.try_into().map_err(|_| anyhow!("{name}: bad length"))?))
+}
+
 async fn ssh_key(db: &PgPool, kek: &Kek, name: &str) -> Result<PrivateKey> {
     let (_, private) = load_or_create(db, kek, name, gen_ssh).await?;
     Ok(PrivateKey::from_openssh(&private)?)
@@ -309,13 +320,9 @@ impl Keys {
                 agent_ca.algorithm().name()
             );
         }
-        let (_, gk) = load_or_create(db, &kek, "grant_key", || {
-            let seed: [u8; 32] = rand::random();
-            Ok((hex::encode(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().as_bytes()), seed.to_vec()))
-        })
-        .await?;
-        let grant_key = ed25519_dalek::SigningKey::from_bytes(&gk.try_into().map_err(|_| anyhow!("grant key"))?);
         Ok(Keys {
+            grant_key: ed25519_key(db, &kek, "grant_key").await?,
+            app_jwt_key: ed25519_key(db, &kek, "app_jwt_key").await?,
             ssh_user_ca: ssh_key(db, &kek, "ssh_user_ca").await?,
             ssh_node_ca: ssh_key(db, &kek, "ssh_node_ca").await?,
             ssh_host_key: ssh_key(db, &kek, "ssh_host_key").await?,
@@ -324,7 +331,6 @@ impl Keys {
             ca_der: agent_ca.der.clone(),
             agent_ca,
             public_ca,
-            grant_key,
         })
     }
 

@@ -30,7 +30,7 @@ reqwest.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
-hyper = "1"
+hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = "0.1"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "uuid", "chrono", "json"] }
 chrono = { version = "0.4", features = ["serde"] }

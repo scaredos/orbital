@@ -13,7 +13,7 @@ SSH, HTTPS, RDP and VNC to any host without a VPN, without open inbound ports, a
 </div>
 
 > [!WARNING]
-> Orbital is pre-alpha. SSH access (CLI and browser), approvals, recording and the portal work end to end; HTTPS apps, RDP/VNC and generic TCP are not built yet, and nothing here is production-ready. Star or watch the repo to follow along.
+> Orbital is pre-alpha. SSH access (CLI and browser), HTTPS apps, approvals, recording and the portal work end to end; RDP/VNC and generic TCP are not built yet, and nothing here is production-ready. Star or watch the repo to follow along.
 
 ---
 
@@ -138,7 +138,7 @@ docs/             quickstart, installation, usage, OpenAPI spec
 
 - [x] **Core.** Enrollment, tunnels, SSO, policy, approvals, recorded SSH via CLI, docker-compose
 - [x] **Portal.** Full web UI, browser SSH terminal, live view, roles
-- [ ] **HTTPS apps.** Wildcard app proxy with request logs
+- [x] **HTTPS apps.** Wildcard app proxy with request logs (plain-HTTP upstreams)
 - [ ] **Desktops.** RDP/VNC through guacd with recording
 - [ ] **Any TCP.** `orbital proxy` for databases and other TCP services
 - [x] **Agent updates.** Version reporting, signed remote updates with staged rollouts and rollback, opt-in auto-update

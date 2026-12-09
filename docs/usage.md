@@ -144,6 +144,11 @@ browser SSH terminal: nodes and add-node, agent updates, access requests, the ap
 replay, live view, the policy editor and roles. Browser sessions go through the same relay as
 `orbital ssh`, so they are approved, recorded and revocable in the same way.
 
+When the orchestrator has `ORBITAL_APPS_DOMAIN` set, a node's web services open in the browser at
+`https://<service>.<apps domain>` (or `<service>--<node>.<apps domain>` when several nodes expose the
+same name). The first visit sends you to the portal to give a reason, and approval rules apply as for
+SSH. Every request is logged. Upstreams must speak plain HTTP.
+
 ## Environment variables
 
 | Variable | Effect |

@@ -36,7 +36,7 @@ echo "== enroll node"
 cmd=$(as alice orbital node add 2>/dev/null)
 dl=$(printf '%s' "$cmd" | grep -o "https://[^'?]*/dl/[^'?]*" | head -1)
 [ -n "$dl" ] || fail "no download url in: $cmd"
-$DC exec -T host sh -c "curl -fsS --cacert /ca.pem \"$dl?arch=\$(uname -m)\" -o /tmp/orbital-agent && chmod +x /tmp/orbital-agent && /tmp/orbital-agent install -y --name test --label env=dev --expose ssh=22" \
+$DC exec -T host sh -c "curl -fsS --cacert /ca.pem \"$dl?arch=\$(uname -m)\" -o /tmp/orbital-agent && chmod +x /tmp/orbital-agent && /tmp/orbital-agent install -y --name test --label env=dev --expose ssh=22 --expose web=8080" \
   || fail "agent install"
 $DC exec -d host runuser -u orbital -- /opt/orbital/orbital-agent run
 online() { as alice orbital ls | grep -E '^test +online'; }
@@ -150,6 +150,56 @@ elapsed=$(( $(date +%s) - start ))
 [ "$elapsed" -lt 15 ] || fail "killed browser session lingered ${elapsed}s"
 $DC exec -T client grep -q 'killed by carol' /tmp/term2.out || fail "terminal did not show the kill reason: $($DC exec -T client cat /tmp/term2.out)"
 pass "carol killed the live browser session from the portal (${elapsed}s)"
+
+echo "== HTTPS apps"
+APP=https://web.apps.orbital.test:8443
+# ac <user> <curl args>: curl an app host through the orchestrator, with that user's app cookie jar
+ac() { local u=$1; shift; $DC exec -T client curl -sS --cacert /ca.pem --connect-to ::orchestrator:8443 -c "/tmp/appjar-$u" -b "/tmp/appjar-$u" "$@"; }
+# json <user> <csrf> <path> <body> [curl args]: POST JSON with the user's portal session
+json() { local u=$1 c=$2 p=$3 d=$4; shift 4; pc "$u" -X POST -H "x-orbital-csrf: $c" -H 'content-type: application/json' -d "$d" "$@" "$ORCH$p"; }
+$DC exec -d host python3 /e2e/app.py 8080
+loc=$(ac alice -o /dev/null -w '%{http_code} %{redirect_url}' "$APP/echo?from=e2e")
+[ "$loc" = "302 https://orchestrator:8443/#app/web" ] || fail "app without a session went to: $loc"
+json alice "$csrf_alice" /v1/apps/open '{"app":"web"}' | grep -q '"need_grant":true' || fail "first visit did not ask for a reason"
+json alice "$csrf_alice" /v1/grants '{"node":"test","service":"web","reason":"app e2e"}' | grep -q '"status":"approved"' || fail "web grant"
+url=$(json alice "$csrf_alice" /v1/apps/open '{"app":"web"}' | jq 'd["url"]') || fail "no handoff url after the grant"
+loc=$(ac alice -o /dev/null -w '%{http_code} %{redirect_url}' "$url")
+[ "$loc" = "302 $APP/echo?from=e2e" ] || fail "handoff did not land back on the app: $loc"
+[ "$(ac alice -o /dev/null -w '%{redirect_url}' "$url")" = "https://orchestrator:8443/#app/web" ] || fail "handoff code was accepted twice"
+$DC exec -T client grep -q 'web.apps.orbital.test.*orbital_app' /tmp/appjar-alice || fail "no app cookie"
+$DC exec -T client grep -q 'orbital_session' /tmp/appjar-alice && fail "portal cookie present on the app host"
+pass "unauthenticated visit -> portal (reason prompt) -> grant -> single-use handoff -> back on the app"
+
+pc alice $ORCH/.well-known/jwks.json | $DC exec -T client sh -c 'cat > /tmp/jwks.json'
+echo=$(ac alice -H 'X-Orbital-User: mallory' -H 'X-Orbital-Email: mallory@evil.test' -H 'X-Orbital-JWT: forged' \
+  -H 'X-Orbital-Groups: orbital-admins' "$APP/echo?from=e2e") || fail "app request"
+printf '%s' "$echo" | $DC exec -T client python3 /e2e/appcheck.py jwt /tmp/jwks.json alice >/dev/null || fail "identity headers: $echo"
+pass "app got X-Orbital-User/-Email and an X-Orbital-JWT that verifies against JWKS; spoofed X-Orbital-* headers stripped"
+$DC exec -T client python3 /e2e/appcheck.py upgrade /tmp/appjar-alice web.apps.orbital.test >/dev/null || fail "upgrade through the app proxy"
+pass "Upgrade (WebSocket-style) request piped through to the app"
+
+csrf_bob=$($DC exec -T client sh /e2e/portal-login.sh bob bob-dev-pw) && [ -n "$csrf_bob" ] || fail "portal login bob"
+code=$(json bob "$csrf_bob" /v1/apps/open '{"app":"web"}' -o /dev/null -w '%{http_code}')
+[ "$code" = 403 ] || fail "bob opening the app returned $code"
+code=$(json bob "$csrf_bob" /v1/grants '{"node":"test","service":"web","reason":"let me in"}' -o /dev/null -w '%{http_code}')
+[ "$code" = 403 ] || fail "bob's app grant returned $code"
+pass "user without a matching rule gets 403 for the app"
+
+sleep 1
+pc carol "$ORCH/v1/audit?kind=http.request&limit=50" | jq "next(e for e in d if e['actor'] == 'alice' and e['data']['path'] == '/echo' and e['data']['status'] == 200 and e['data']['bytes'] > 0 and e['data']['method'] == 'GET')" >/dev/null \
+  || fail "no http.request audit row for alice's GET /echo"
+pc carol "$ORCH/v1/audit?kind=http.request&limit=50" | grep -q 'from=e2e' && fail "query string leaked into the request log"
+reqs=$(pc carol $ORCH/v1/sessions | jq "next(s['requests'] for s in d if s['protocol'] == 'https' and not s['ended_at'])") || fail "no live https session row"
+[ "$reqs" -ge 2 ] || fail "https session counts $reqs requests"
+pass "each app request is an audit row (method, path, status, bytes, duration); session lists $reqs requests"
+
+as alice orbital policy | jq '[r for r in d if r["name"] != "devs-web"]' | $DC exec -T client sh -c 'cat > /tmp/noweb.json'
+as alice orbital policy /tmp/noweb.json >/dev/null || fail "policy without the app rule"
+code=$(ac alice -o /tmp/revoked.out -w '%{http_code}' "$APP/echo")
+as alice orbital policy /e2e/policy.json >/dev/null || fail "restore policy"
+[ "$code" = 403 ] || fail "app request after the rule was removed returned $code"
+$DC exec -T client grep -q 'access revoked' /tmp/revoked.out || fail "403 without a reason: $($DC exec -T client cat /tmp/revoked.out)"
+pass "live revocation: the next app request after the policy change got 403"
 
 echo "== sftp audit via orbital setup"
 as alice sh -c 'HOME=/root orbital setup >/dev/null; printf "put /etc/os-release /tmp/uploaded.txt\nget /etc/hostname /tmp/got\n" > /tmp/batch'

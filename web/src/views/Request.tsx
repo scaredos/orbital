@@ -7,14 +7,31 @@ type Draft = { node: string; service: string; login: string; reason: string; eme
 
 export const usable = (g: Grant) => g.status === 'approved' && !!g.expires_at && new Date(g.expires_at) > new Date();
 
-export function Request({ node: preset }: { node?: string }) {
+/** Hands the browser to the app if the user holds a usable grant; otherwise says which grant to ask for. */
+export async function openApp(label: string): Promise<{ node: string; service: string } | undefined> {
+  const r = await api<{ url?: string; node: string; service: string }>('/v1/apps/open', 'POST', { app: label });
+  if (r.url) { location.replace(r.url); return undefined; }
+  return r;
+}
+
+/** `#app/<label>`: where an app host sends a browser without an app session. */
+export function OpenApp({ label = '' }: { label?: string }) {
+  const [need, setNeed] = useState<{ node: string; service: string }>();
+  const [error, setError] = useState('');
+  useEffect(() => { openApp(label).then(setNeed, x => setError((x as Error).message)); }, [label]);
+  if (error) return <Callout kind="bad">Cannot open {label}: {error}</Callout>;
+  if (!need) return <p className="small">Opening {label}…</p>;
+  return <Request node={need.node} service={need.service} app={label} />;
+}
+
+export function Request({ node: preset, service: presetSvc, app }: { node?: string; service?: string; app?: string }) {
   const me = useMe();
   const [nodes] = usePoll<Node[]>('/v1/nodes', 0);
   const [grants, , reloadGrants] = usePoll<Grant[]>('/v1/grants', 5000);
   // survives the step-up round trip to the IdP
   const [d, setD] = useState<Draft>(() => {
     try { const s = sessionStorage.getItem(DRAFT); if (s) { sessionStorage.removeItem(DRAFT); return JSON.parse(s); } } catch { /* ignore */ }
-    return { node: preset ? decodeURIComponent(preset) : '', service: 'ssh', login: me.username, reason: '', emergency: false };
+    return { node: preset ? decodeURIComponent(preset) : '', service: presetSvc ? decodeURIComponent(presetSvc) : 'ssh', login: me.username, reason: '', emergency: false };
   });
   const [grant, setGrant] = useState<Grant>();
   const [error, setError] = useState('');
@@ -23,6 +40,9 @@ export function Request({ node: preset }: { node?: string }) {
   const online = (nodes ?? []).filter(n => n.online);
   const target = online.find(n => n.name === d.node);
   useEffect(() => { if (!d.node && online[0]) setD(x => ({ ...x, node: online[0].name })); }, [online, d.node]);
+  // never send a service the dropdown isn't showing: fall back to ssh, else the node's first service
+  const svcs = Object.keys(target?.services ?? { ssh: 22 });
+  const service = svcs.includes(d.service) ? d.service : svcs.includes('ssh') ? 'ssh' : svcs[0] ?? 'ssh';
 
   // pending grant: poll until someone decides
   useEffect(() => {
@@ -32,6 +52,14 @@ export function Request({ node: preset }: { node?: string }) {
   }, [grant]);
 
   const set = (p: Partial<Draft>) => setD(x => ({ ...x, ...p }));
+  const ssh = service === 'ssh';
+  const go = (g: Grant) => {
+    if (g.service === 'ssh') location.hash = `terminal/${g.id}`;
+    else openApp(app ?? `${g.service}--${g.node_name}`).catch(x => setError((x as Error).message));
+  };
+
+  // an approval arriving while the app waits opens it
+  useEffect(() => { if (app && grant && usable(grant)) go(grant); }, [grant?.status]); // eslint-disable-line react-hooks/exhaustive-deps
   const reasonLen = d.reason.trim().length;
 
   const submit = async (e: React.FormEvent) => {
@@ -42,33 +70,36 @@ export function Request({ node: preset }: { node?: string }) {
     }
     setBusy(true); setError(''); setGrant(undefined);
     try {
-      const g = await api<Grant>('/v1/grants', 'POST', { node: d.node, service: d.service, login: d.login, reason: d.reason.trim(), emergency: d.emergency });
+      const g = await api<Grant>('/v1/grants', 'POST', { node: d.node, service, login: ssh ? d.login : undefined, reason: d.reason.trim(), emergency: d.emergency });
       setGrant(g); reloadGrants();
-      if (usable(g) && g.service === 'ssh') location.hash = `terminal/${g.id}`;
+      if (usable(g) && (ssh || me.apps_domain)) go(g);
     } catch (x) { setError((x as Error).message); }
     setBusy(false);
   };
 
   return (
     <>
-      <div className="rise"><h1>Request access</h1><p className="sub">Every session needs a reason. Some rules also need an approver.</p></div>
+      <div className="rise"><h1>{app ? `Open ${app}` : 'Request access'}</h1><p className="sub">Every session needs a reason. Some rules also need an approver.</p></div>
+      {app && <div className="mb-4"><Callout kind="warn"><b className="mono">{app}.{me.apps_domain}</b> is protected by Orbital. Say why you need it; every request is logged.</Callout></div>}
       <div className="grid gap-4 lg:grid-cols-[1.3fr_1fr]">
         <form className="card pad rise" style={{ '--i': 1 } as React.CSSProperties} onSubmit={submit}>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="field"><label className="f" htmlFor="r-node">Node</label>
-              <select id="r-node" className="input" value={d.node} onChange={e => set({ node: e.target.value, service: 'ssh' })}>
+              <select id="r-node" className="input" disabled={!!app} value={d.node} onChange={e => set({ node: e.target.value, service: 'ssh' })}>
                 {!online.length && <option value="">No online nodes</option>}
                 {online.map(n => <option key={n.name}>{n.name}</option>)}
               </select></div>
             <div className="field"><label className="f" htmlFor="r-svc">Service</label>
-              <select id="r-svc" className="input" value={d.service} onChange={e => set({ service: e.target.value })}>
+              <select id="r-svc" className="input" disabled={!!app} value={service} onChange={e => { set({ service: e.target.value }); setError(''); }}>
                 {Object.entries(target?.services ?? { ssh: 22 }).map(([s, p]) => <option key={s} value={s}>{s} :{p}</option>)}
               </select>
-              {d.service !== 'ssh' && <div className="hint">Browser access is SSH only for now; use <code>orbital proxy</code> for other services.</div>}
+              {!ssh && <div className="hint">{me.apps_domain
+                ? <>Web apps open at <span className="mono">https://{service}.{me.apps_domain}</span></>
+                : <>Only SSH can be opened here: HTTPS apps need <code>ORBITAL_APPS_DOMAIN</code> set on the orchestrator.</>}</div>}
             </div>
-            <div className="field"><label className="f" htmlFor="r-login">Login as</label>
+            {ssh && <div className="field"><label className="f" htmlFor="r-login">Login as</label>
               <input id="r-login" className="input mono" value={d.login} onChange={e => set({ login: e.target.value })} />
-              <div className="hint">Must be listed in a rule's logins. root only if a rule names it.</div></div>
+              <div className="hint">Must be listed in a rule's logins. root only if a rule names it.</div></div>}
           </div>
           <div className="field"><label className="f" htmlFor="reason">Reason <span style={{ color: 'var(--bad)' }}>*</span></label>
             <textarea id="reason" className="input" required minLength={10} maxLength={1000} value={d.reason} onChange={e => set({ reason: e.target.value })}
@@ -81,13 +112,13 @@ export function Request({ node: preset }: { node?: string }) {
           {d.emergency && <div className="field"><Callout kind="bad"><b>Emergency access.</b> {me.fresh ? 'Security gets paged and the session is marked for review.' : "You'll be asked to re-authenticate with SSO first. Security gets paged and the session is marked for review."}</Callout></div>}
           {error && <div className="field"><Callout kind="bad">{error}</Callout></div>}
           {grant?.status === 'pending' && <div className="field" role="status"><Callout kind="warn">Waiting for an approver. Rule requires approval; this page updates when someone decides.</Callout></div>}
-          {grant && usable(grant) && <div className="field"><Callout kind="ok">Approved until {new Date(grant.expires_at!).toLocaleTimeString()}. <a href={`#terminal/${grant.id}`}>Open terminal</a></Callout></div>}
+          {grant && usable(grant) && <div className="field"><Callout kind="ok">Approved until {new Date(grant.expires_at!).toLocaleTimeString()}. <a href="#" onClick={e => { e.preventDefault(); go(grant); }}>{grant.service === 'ssh' ? 'Open terminal' : 'Open app'}</a></Callout></div>}
           {grant && (grant.status === 'denied' || grant.status === 'revoked') && <div className="field"><Callout kind="bad">Request {grant.status}.</Callout></div>}
           <div className="row">
             <button className={`btn ${d.emergency ? 'danger solid' : 'primary'}`} disabled={busy || reasonLen < 10 || !d.node}>
               {d.emergency ? (me.fresh ? 'Break glass & connect' : 'Re-authenticate & break glass') : 'Request access'}
             </button>
-            <span className="small">Recorded session · SSH CA cert valid 5 min</span>
+            <span className="small">{ssh ? 'Recorded session · SSH CA cert valid 5 min' : 'Every request is logged · identity passed to the app as a signed JWT'}</span>
           </div>
         </form>
         <div className="card pad rise" style={{ '--i': 2 } as React.CSSProperties}>
@@ -108,7 +139,7 @@ export function Request({ node: preset }: { node?: string }) {
                   <span className={`chip ${usable(g) ? 'ok' : g.status === 'pending' ? 'warn' : g.status === 'approved' ? '' : 'bad'}`}>{usable(g) ? 'active' : g.status === 'approved' ? 'expired' : g.status}</span>
                   {g.emergency && <> <span className="chip bad">break-glass</span></>}
                   <div className="small">"{g.reason}"</div>
-                  {usable(g) && g.service === 'ssh' && <a className="small" href={`#terminal/${g.id}`}>Open terminal</a>}
+                  {usable(g) && (g.service === 'ssh' || me.apps_domain) && <a className="small" href="#" onClick={e => { e.preventDefault(); go(g); }}>{g.service === 'ssh' ? 'Open terminal' : 'Open app'}</a>}
                 </div>
               </div>
             ))}
